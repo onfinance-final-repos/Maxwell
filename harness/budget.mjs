@@ -1,4 +1,5 @@
-// Per-call token budget: input + output (reasoning included) of every model call <= stepBudget.
+// Per-call token budget: input + output (reasoning included) of every model call <= stepBudget,
+// which defaults to the model's context window. Output is also capped at the model's maximum.
 //
 // OpenAI counts reasoning tokens as output, so max_output_tokens = stepBudget - input is a hard
 // ceiling on the call. The input is not known exactly before sending (no tokenizer is bundled),
@@ -9,8 +10,10 @@
 const DEFAULT_BYTES_PER_TOKEN = 3; // conservative for code and English (o200k averages ~3.5-4.5)
 
 export class StepBudget {
-	constructor({ stepBudget = 128_000, minOutput = 16_000, safety = 1_000 } = {}) {
+	constructor({ stepBudget, minOutput = 16_000, safety = 1_000, maxOutputCap = Number.POSITIVE_INFINITY } = {}) {
+		if (!stepBudget) throw new Error("stepBudget is required");
 		this.stepBudget = stepBudget;
+		this.maxOutputCap = maxOutputCap;
 		this.minOutput = minOutput;
 		this.safety = safety;
 		this.tokensPerByte = 1 / DEFAULT_BYTES_PER_TOKEN;
@@ -35,8 +38,9 @@ export class StepBudget {
 	 */
 	apply(payload, label) {
 		const { bytes, tokens } = this.estimateInput(payload);
-		const maxOutput = this.stepBudget - tokens - this.safety;
-		if (maxOutput < this.minOutput) {
+		const room = this.stepBudget - tokens - this.safety;
+		const maxOutput = Math.min(room, this.maxOutputCap);
+		if (room < this.minOutput) {
 			payload.max_output_tokens = 16;
 			const blocked = { label, bytes, estimatedInput: tokens, maxOutput, blocked: true };
 			this.blocked.push(blocked);

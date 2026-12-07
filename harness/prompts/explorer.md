@@ -22,8 +22,9 @@ Save these views with `save_view` (kind, name, content):
    path that carries untrusted data or manages a resource relevant to the task. Name each one
    after the path, for example `sequence-get-request-to-file-path`.
 
-Budget: the investigator sees the `model` view and all `structural` views together in at most
-{{MODEL_BUDGET_TOKENS}} tokens, and each `behavioral` view on its own. Prefer precise facts about the
+Budget: the UML representation, meaning the `model` view and all `structural` views together,
+must not exceed {{MODEL_BUDGET_TOKENS}} tokens; structural views beyond that are dropped. The
+investigator fetches one `behavioral` view on its own. Prefer precise facts about the
 relevant code over coverage of unrelated code.
 
 Work from the code only. Do not guess about code you have not read. When the views are saved,

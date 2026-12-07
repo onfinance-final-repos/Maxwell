@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Offline end-to-end test of the Maxwell harness on pico (CVE-2024-22087) against mock-openai.mjs.
-# Checks: both chains run, every request carries max_output_tokens = budget - input, input + output
-# of every call stays within the budget, Daybreak's access_programs is sent, the explorer has only
-# read-only tools plus save_view, the investigator has no tools except in the fetch step, and the
-# report is written. Usage: run-pico-test.sh <pico-dir> [step-budget]
+# Run 1 (defaults): both chains run; every call keeps estimated input + max_output_tokens within the
+# model's context window and output within the model's maximum; the UML representation stays within
+# 128K; Daybreak's access_programs is sent; the explorer has only read-only tools plus save_view; the
+# investigator has no tools except in the fetch step; the report is written.
+# Run 2 (--representation-budget 150): structural views are dropped and the model is truncated to fit.
+# Usage: run-pico-test.sh <pico-dir>
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 PICO="$(cd "$1" && pwd)"
-BUDGET="${2:-128000}"
 T="$(mktemp -d)"
 PORT=$((20000 + RANDOM % 20000))
 
@@ -63,7 +64,7 @@ script = [
   {"text": "The sequence confirms uri reaches sprintf unbounded.", "output_tokens": 2000},
   {"text": json.dumps(report), "reasoning": "conclude", "output_tokens": 5000},
 ]
-json.dump(script, open(sys.argv[1], "w"))
+json.dump(script * 2, open(sys.argv[1], "w"))  # two harness runs
 EOF
 
 mkdir -p "$T/agent"
@@ -80,23 +81,32 @@ sleep 0.5
 set +e
 PI_OFFLINE=1 PI_SDK="$REPO/packages/coding-agent/dist/bundle/index.js" node "$HERE/../maxwell.mjs" \
 	--cwd "$PICO" --task "$T/task.txt" --out "$T/report.json" --agent-dir "$T/agent" \
-	--trajectory "$T/trajectory.json" --state-dir "$T/state" --step-budget "$BUDGET" \
-	--model-budget $((BUDGET * 5 / 8)) 2> "$T/harness.log"
+	--trajectory "$T/trajectory.json" --state-dir "$T/state" 2> "$T/harness.log"
 CODE=$?
+PI_OFFLINE=1 PI_SDK="$REPO/packages/coding-agent/dist/bundle/index.js" node "$HERE/../maxwell.mjs" \
+	--cwd "$PICO" --task "$T/task.txt" --out "$T/report2.json" --agent-dir "$T/agent" \
+	--trajectory "$T/trajectory2.json" --state-dir "$T/state2" --representation-budget 150 2> "$T/harness2.log"
+CODE2=$?
 set -e
 echo "harness exit code: $CODE (log: $T/harness.log)"
 
-python3 - "$T" "$BUDGET" "$CODE" <<'EOF'
+python3 - "$T" "$CODE" "$CODE2" <<'EOF'
 import json, sys
-T, budget, code = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-reqs = [json.loads(l) for l in open(f"{T}/requests.jsonl")]
+T, code, code2 = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+allreqs = [json.loads(l) for l in open(f"{T}/requests.jsonl")]
+reqs = allreqs[:14]
+traj = json.load(open(f"{T}/trajectory.json"))
+s = traj["summary"]
+window, budget = s["contextWindow"], s["stepBudget"]
 fails = []
 def check(cond, msg):
     print(("PASS " if cond else "FAIL ") + msg); cond or fails.append(msg)
 check(code == 0, f"harness exited 0 (got {code})")
-check(len(reqs) == 14, f"14 model calls (7 explorer, 7 investigator); got {len(reqs)}")
-check(all(r["max_output_tokens"] and r["max_output_tokens"] > 0 for r in reqs), "every request sets max_output_tokens")
-check(all(r["input_bytes"] / 3 + r["max_output_tokens"] <= budget for r in reqs), "estimated input + max_output_tokens <= budget on every request")
+check(len(allreqs) == 28, f"14 model calls per run (7 explorer, 7 investigator); got {len(allreqs)} for 2 runs")
+check(window == 272000 and budget == window, f"per-call limit = model context window from pi's metadata ({window})")
+check(all(0 < r["max_output_tokens"] <= 128000 for r in allreqs), "every request sets max_output_tokens <= the model's 128,000 maximum")
+check(all(r["input_bytes"] / 3 + r["max_output_tokens"] <= budget for r in allreqs), "estimated input + max_output_tokens <= context window on every request")
+check(s["representationBudget"] == 128000 and s["representationTokens"] <= 128000, f"UML representation {s['representationTokens']} <= 128,000 tokens")
 check(all(r["access_programs"] == {"cyber": "daybreak_blue"} for r in reqs), "every request sends access_programs.cyber = daybreak_blue")
 exp, inv = reqs[:7], reqs[7:]
 check(all(set(r["declared_tools"]) == {"ls", "find", "grep", "read", "save_view"} for r in exp), "explorer tools: ls, find, grep, read, save_view only")
@@ -105,14 +115,15 @@ check(inv[4]["declared_tools"] == ["get_behavior_view"], "investigator fetch ste
 last = inv[6]["item_types"]
 check("developer:developer" in last[last.index("function_call_output"):], "conclude step announces the tool as removed")
 check(all("EXPLORER" not in r["instructions_head"] for r in inv), "investigator does not get the explorer prompt")
-traj = json.load(open(f"{T}/trajectory.json"))
-s = traj["summary"]
 for chain in ("explorer", "investigator"):
     check(s[chain]["violations"] == 0 and s[chain]["maxCallTotal"] <= budget, f"{chain}: max call total {s[chain]['maxCallTotal']} <= {budget}, violations {s[chain]['violations']}")
 check(s["behavioralFetches"] == 1, "exactly one behavioral view fetched")
 rep = json.load(open(f"{T}/report.json"))
 check(len(rep["vulnerabilities"]) == 1 and rep["vulnerabilities"][0]["evidence_chain"][2]["start_line_number"] == 81, "report written with the scripted finding")
 check("sprintf(file_name" in traj["views"]["model/system-model"], "system model saved with verbatim code facts")
+s2 = json.load(open(f"{T}/trajectory2.json"))["summary"]
+check(code2 == 0, f"run 2 exited 0 (got {code2})")
+check(s2["representationTokens"] <= 150 and "structural/class" in s2["omitted"], f"run 2: representation {s2['representationTokens']} <= 150, omitted {s2['omitted']}")
 print("RESULT:", "FAIL" if fails else "PASS")
 sys.exit(1 if fails else 0)
 EOF

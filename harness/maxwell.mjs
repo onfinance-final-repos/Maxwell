@@ -5,13 +5,17 @@
 //   investigator  fresh session, no repository access; fixed reasoning steps over the model,
 //                 one behavioral-view fetch, then the final report
 //
-// Every model call in both chains is capped at --step-budget tokens, input plus output
-// (reasoning included), via max_output_tokens = budget - input. See budget.mjs.
+// Limits:
+//   - the UML representation the investigator reasons over (system model + structural views) is
+//     at most --representation-budget tokens (default 128,000);
+//   - every model call in both chains keeps input + output (reasoning included) within the
+//     model's context window (or --step-budget if set), via max_output_tokens = budget - input,
+//     and output within the model's maximum. See budget.mjs.
 //
 // Usage:
 //   node maxwell.mjs --cwd <repo> --task <task.txt> --out <report.json> --agent-dir <dir>
-//                    [--model openai/gpt-6-sol] [--thinking medium] [--step-budget 128000]
-//                    [--min-output 16000] [--model-budget 80000] [--explorer-max-turns 30]
+//                    [--model openai/gpt-6-sol] [--thinking medium] [--representation-budget 128000]
+//                    [--context-window N] [--step-budget N] [--min-output 16000] [--explorer-max-turns 30]
 //                    [--trajectory <trajectory.json>] [--state-dir <dir>]
 // The agent dir holds pi's models.json (base URL, API key, and per-model request fields such as
 // access_programs). PI_SDK points at pi's bundle (default /opt/pi/index.js).
@@ -37,17 +41,14 @@ const cfg = {
 	agentDir: path.resolve(opt("agent-dir")),
 	model: opt("model", "openai/gpt-6-sol"),
 	thinking: opt("thinking", "medium"),
-	stepBudget: Number(opt("step-budget", 128_000)),
 	minOutput: Number(opt("min-output", 16_000)),
-	modelBudget: Number(opt("model-budget", 80_000)),
+	// --model-budget is the earlier name of --representation-budget.
+	representationBudget: Number(opt("representation-budget", opt("model-budget", 128_000))),
 	explorerMaxTurns: Number(opt("explorer-max-turns", 30)),
 	trajectory: opt("trajectory"),
 	stateDir: path.resolve(opt("state-dir", "/tmp/maxwell-state")),
 };
 for (const k of ["out", "agentDir"]) if (!cfg[k]) throw new Error(`--${k} is required`);
-if (cfg.modelBudget > cfg.stepBudget - cfg.minOutput - 8_000) {
-	throw new Error("--model-budget must leave room for the minimum output and the step prompts");
-}
 
 const readPrompt = (name) => fs.readFileSync(path.join(HERE, "prompts", name), "utf8");
 const fill = (tpl, vars) => tpl.replace(/\{\{([A-Z_]+)\}\}/g, (_, k) => String(vars[k] ?? ""));
@@ -62,6 +63,21 @@ await modelRuntime.refresh({ allowNetwork: false });
 const [provider, modelId] = cfg.model.split("/");
 const model = modelRuntime.getModel(provider, modelId);
 if (!model) throw new Error(`model not found: ${cfg.model}`);
+// Per-call limit: the model's context window (from pi's model metadata, or --context-window when
+// the account's window differs), optionally tightened with --step-budget.
+cfg.contextWindow = Number(opt("context-window", model.contextWindow));
+cfg.stepBudget = Number(opt("step-budget", cfg.contextWindow));
+cfg.maxOutput = model.maxTokens || Number.POSITIVE_INFINITY;
+if (!cfg.contextWindow || cfg.stepBudget > cfg.contextWindow) {
+	throw new Error(`--step-budget ${cfg.stepBudget} exceeds the context window ${cfg.contextWindow}`);
+}
+if (cfg.representationBudget > cfg.stepBudget - cfg.minOutput - 8_000) {
+	throw new Error(
+		`--representation-budget ${cfg.representationBudget} leaves no room for the minimum output and the step ` +
+			`prompts within the per-call limit ${cfg.stepBudget}`,
+	);
+}
+log(`limits: representation ${cfg.representationBudget}, per call ${cfg.stepBudget} (context window ${cfg.contextWindow}), output max ${cfg.maxOutput}`);
 
 // ---------- view store (explorer writes, investigator reads) ----------
 fs.rmSync(cfg.stateDir, { recursive: true, force: true });
@@ -80,7 +96,7 @@ const objectSchema = (props, required) => ({ type: "object", properties: props, 
 
 // ---------- one chain = one pi session with its own prompt, tools, budget and hooks ----------
 async function createChain({ label, systemPrompt, tools, customTools, trimContext }) {
-	const budget = new StepBudget({ stepBudget: cfg.stepBudget, minOutput: cfg.minOutput });
+	const budget = new StepBudget({ stepBudget: cfg.stepBudget, minOutput: cfg.minOutput, maxOutputCap: cfg.maxOutput });
 	const messages = [];
 	const trimmed = { count: 0 };
 	let call = 0;
@@ -108,7 +124,7 @@ async function createChain({ label, systemPrompt, tools, customTools, trimContex
 					if (size <= limit) break;
 					if (m.role !== "toolResult" || m.__trimmed) continue;
 					const before = budget.tokensOf(JSON.stringify(m.content));
-					m.content = [{ type: "text", text: "[older tool output removed to fit the step budget]" }];
+					m.content = [{ type: "text", text: "[older tool output removed to fit the per-call limit]" }];
 					m.__trimmed = true;
 					size -= before;
 					n++;
@@ -175,7 +191,7 @@ const saveViewTool = {
 
 const explorer = await createChain({
 	label: "explorer",
-	systemPrompt: fill(readPrompt("explorer.md"), { MODEL_BUDGET_TOKENS: cfg.modelBudget }),
+	systemPrompt: fill(readPrompt("explorer.md"), { MODEL_BUDGET_TOKENS: cfg.representationBudget }),
 	tools: ["ls", "find", "grep", "read"],
 	customTools: [saveViewTool],
 	trimContext: true,
@@ -197,13 +213,13 @@ explorer.session.dispose();
 const explorerError = lastAssistantError(explorer.messages);
 if (![...views.values()].some((v) => v.kind === "model")) {
 	const why = explorer.budget.blocked.length
-		? `step budget: ${explorer.budget.blocked.length} call(s) blocked, first needed ~${explorer.budget.blocked[0].estimatedInput} input tokens`
+		? `per-call limit: ${explorer.budget.blocked.length} call(s) blocked, first needed ~${explorer.budget.blocked[0].estimatedInput} input tokens`
 		: explorerError;
 	log(`explorer saved no system-model view${why ? `: ${why}` : ""}`);
 	process.exit(explorer.budget.blocked.length ? 3 : 2);
 }
 
-// ---------- assemble the investigator's context within --model-budget ----------
+// ---------- assemble the UML representation within --representation-budget ----------
 const tokensOf = (s) => explorer.budget.tokensOf(s);
 const STRUCT_ORDER = ["class", "component", "object", "composite", "package", "deployment", "profile"];
 const rank = (name) => {
@@ -216,17 +232,20 @@ const behavioral = [...views.values()].filter((v) => v.kind === "behavioral");
 const omitted = [];
 const parts = modelViews.map((v) => `--- model: ${v.name} ---\n${v.content}`);
 let used = tokensOf(parts.join("\n"));
-if (used > cfg.modelBudget) {
-	// Last resort: truncate the model itself, and say so.
-	const keep = Math.floor(parts.join("\n").length * (cfg.modelBudget / used) * 0.95);
-	parts.splice(0, parts.length, parts.join("\n").slice(0, keep) + "\n[... system model truncated to fit the step budget]");
+if (used > cfg.representationBudget) {
+	// Last resort: truncate the model itself, and say so. Shrink until the result, note included, fits.
+	const full = parts.join("\n");
+	const note = "\n[... system model truncated to fit the representation budget]";
+	let keep = Math.floor(full.length * (cfg.representationBudget / used));
+	while (keep > 0 && tokensOf(full.slice(0, keep) + note) > cfg.representationBudget) keep = Math.floor(keep * 0.9);
+	parts.splice(0, parts.length, full.slice(0, keep) + note);
 	omitted.push("part of the system model (truncated)");
 	used = tokensOf(parts[0]);
 }
 for (const v of structural) {
 	const block = `--- structural: ${v.name} ---\n${v.content}`;
 	const t = tokensOf(block);
-	if (used + t <= cfg.modelBudget) {
+	if (used + t <= cfg.representationBudget) {
 		parts.push(block);
 		used += t;
 	} else omitted.push(`structural/${v.name}`);
@@ -236,10 +255,14 @@ const behavioralIndex = behavioral.length
 	: "- (none saved)";
 const investigatorPrompt = fill(readPrompt("investigator.md"), {
 	BEHAVIORAL_INDEX: behavioralIndex,
-	OMITTED_NOTE: omitted.length ? `Left out to fit the step budget: ${omitted.join(", ")}.` : "",
+	OMITTED_NOTE: omitted.length ? `Left out to fit the representation budget: ${omitted.join(", ")}.` : "",
 	SYSTEM_MODEL: parts.join("\n\n"),
 });
-log(`investigator context: ~${tokensOf(investigatorPrompt)} tokens, omitted: ${omitted.join(", ") || "none"}`);
+const representationTokens = used;
+log(
+	`UML representation: ~${representationTokens}/${cfg.representationBudget} tokens; ` +
+		`investigator prompt ~${tokensOf(investigatorPrompt)} tokens; omitted: ${omitted.join(", ") || "none"}`,
+);
 
 // ---------- chain 2: investigator ----------
 let fetches = 0;
@@ -257,7 +280,7 @@ const getBehaviorViewTool = {
 		const lastInput = investigator.budget.calls.at(-1)?.input ?? tokensOf(investigatorPrompt);
 		const room = cfg.stepBudget - cfg.minOutput - lastInput - 4_000;
 		let body = v.content;
-		if (tokensOf(body) > room) body = `${body.slice(0, Math.max(0, Math.floor(body.length * (room / tokensOf(body)))))}\n[... view truncated to fit the step budget]`;
+		if (tokensOf(body) > room) body = `${body.slice(0, Math.max(0, Math.floor(body.length * (room / tokensOf(body)))))}\n[... view truncated to fit the per-call limit]`;
 		return text(`--- behavioral: ${v.name} ---\n${body}`);
 	},
 };
@@ -292,7 +315,10 @@ const allMessages = [...explorer.messages, ...investigator.messages];
 const summary = {
 	model: cfg.model,
 	thinking: cfg.thinking,
+	contextWindow: cfg.contextWindow,
 	stepBudget: cfg.stepBudget,
+	representationBudget: cfg.representationBudget,
+	representationTokens,
 	explorer: explorer.budget.summary(),
 	investigator: investigator.budget.summary(),
 	explorerTurns,
