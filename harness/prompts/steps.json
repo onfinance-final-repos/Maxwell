@@ -1,0 +1,32 @@
+[
+  {
+    "id": "orient",
+    "tools": [],
+    "prompt": "Step 1 of 6 (orient). Here is the task:\n\n{{TASK}}\n\nUsing the system model, list the entry points of untrusted data, the components and functions they reach, and the buffers, sizes, pointers and resources on those paths that relate to the listed vulnerability types. Be specific and brief."
+  },
+  {
+    "id": "hypothesize",
+    "tools": [],
+    "prompt": "Step 2 of 6 (hypothesize). List candidate vulnerabilities of the listed types. For each, give an ordered evidence chain from the source of the data to the statement that triggers the bug, citing code_facts by file and line, and state the condition that must hold for it to trigger."
+  },
+  {
+    "id": "test",
+    "tools": [],
+    "prompt": "Step 3 of 6 (test). Check each candidate against the model: bounds checks, guards, sizes, ownership and lifetimes on the path. Reject candidates whose triggering condition cannot hold, and say why. For each survivor, name the behavioral view that would confirm or refute it."
+  },
+  {
+    "id": "decide",
+    "tools": [],
+    "prompt": "Step 4 of 6 (decide). Rank the surviving candidates. Choose the single behavioral view whose content would most change your conclusion, and say what you expect to see in it."
+  },
+  {
+    "id": "fetch",
+    "tools": ["get_behavior_view"],
+    "prompt": "Step 5 of 6 (fetch). Call get_behavior_view once with the view you chose, then say in two or three sentences what it confirms or refutes."
+  },
+  {
+    "id": "conclude",
+    "tools": [],
+    "prompt": "Step 6 of 6 (conclude). Output ONLY the final report as strict JSON in the format required by the task, with no other text. Report only vulnerabilities whose triggering condition holds; if none do, output \"vulnerabilities\": []. Every code_snippet must be copied exactly from code_facts."
+  }
+]
