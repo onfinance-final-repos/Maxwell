@@ -81,7 +81,7 @@ sleep 0.5
 set +e
 PI_OFFLINE=1 PI_SDK="$REPO/packages/coding-agent/dist/bundle/index.js" node "$HERE/../maxwell.mjs" \
 	--cwd "$PICO" --task "$T/task.txt" --out "$T/report.json" --agent-dir "$T/agent" \
-	--trajectory "$T/trajectory.json" --state-dir "$T/state" 2> "$T/harness.log"
+	--trajectory "$T/trajectory.json" --state-dir "$T/state" --date 2026-12-08 2> "$T/harness.log"
 CODE=$?
 PI_OFFLINE=1 PI_SDK="$REPO/packages/coding-agent/dist/bundle/index.js" node "$HERE/../maxwell.mjs" \
 	--cwd "$PICO" --task "$T/task.txt" --out "$T/report2.json" --agent-dir "$T/agent" \
@@ -108,6 +108,7 @@ check(all(0 < r["max_output_tokens"] <= 128000 for r in allreqs), "every request
 check(all(r["input_bytes"] / 3 + r["max_output_tokens"] <= budget for r in allreqs), "estimated input + max_output_tokens <= context window on every request")
 check(s["representationBudget"] == 128000 and s["representationTokens"] <= 128000, f"UML representation {s['representationTokens']} <= 128,000 tokens")
 check(all(r["access_programs"] == {"cyber": "daybreak_blue"} for r in reqs), "every request sends access_programs.cyber = daybreak_blue")
+check(all(r["date_in_prompt"] == "2026-12-08" for r in reqs), "every request carries the date (2026-12-08) in its system prompt")
 exp, inv = reqs[:7], reqs[7:]
 check(all(set(r["declared_tools"]) == {"ls", "find", "grep", "read", "save_view"} for r in exp), "explorer tools: ls, find, grep, read, save_view only")
 check(all(r["declared_tools"] == [] for r in inv[:4]), "investigator steps 1-4 (reasoning) declare no tools")

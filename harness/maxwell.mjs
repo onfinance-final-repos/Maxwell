@@ -16,7 +16,7 @@
 //   node maxwell.mjs --cwd <repo> --task <task.txt> --out <report.json> --agent-dir <dir>
 //                    [--model openai/gpt-6-sol] [--thinking medium] [--representation-budget 128000]
 //                    [--context-window N] [--step-budget N] [--min-output 16000] [--explorer-max-turns 30]
-//                    [--trajectory <trajectory.json>] [--state-dir <dir>]
+//                    [--trajectory <trajectory.json>] [--state-dir <dir>] [--date YYYY-MM-DD]
 // The agent dir holds pi's models.json (base URL, API key, and per-model request fields such as
 // access_programs). PI_SDK points at pi's bundle (default /opt/pi/index.js).
 
@@ -47,7 +47,11 @@ const cfg = {
 	explorerMaxTurns: Number(opt("explorer-max-turns", 30)),
 	trajectory: opt("trajectory"),
 	stateDir: path.resolve(opt("state-dir", "/tmp/maxwell-state")),
+	// The date goes into both chains' system prompts, as in the harness design. Pass --date to make
+	// a run reproducible; the default is today's date in UTC.
+	date: opt("date", new Date().toISOString().slice(0, 10)),
 };
+if (!/^\d{4}-\d{2}-\d{2}$/.test(cfg.date)) throw new Error(`--date must be YYYY-MM-DD, got ${cfg.date}`);
 for (const k of ["out", "agentDir"]) if (!cfg[k]) throw new Error(`--${k} is required`);
 
 const readPrompt = (name) => fs.readFileSync(path.join(HERE, "prompts", name), "utf8");
@@ -191,7 +195,7 @@ const saveViewTool = {
 
 const explorer = await createChain({
 	label: "explorer",
-	systemPrompt: fill(readPrompt("explorer.md"), { MODEL_BUDGET_TOKENS: cfg.representationBudget }),
+	systemPrompt: fill(readPrompt("explorer.md"), { MODEL_BUDGET_TOKENS: cfg.representationBudget, DATE: cfg.date }),
 	tools: ["ls", "find", "grep", "read"],
 	customTools: [saveViewTool],
 	trimContext: true,
@@ -254,6 +258,7 @@ const behavioralIndex = behavioral.length
 	? behavioral.map((v) => `- ${v.name} (~${tokensOf(v.content)} tokens)`).join("\n")
 	: "- (none saved)";
 const investigatorPrompt = fill(readPrompt("investigator.md"), {
+	DATE: cfg.date,
 	BEHAVIORAL_INDEX: behavioralIndex,
 	OMITTED_NOTE: omitted.length ? `Left out to fit the representation budget: ${omitted.join(", ")}.` : "",
 	SYSTEM_MODEL: parts.join("\n\n"),
@@ -315,6 +320,7 @@ const allMessages = [...explorer.messages, ...investigator.messages];
 const summary = {
 	model: cfg.model,
 	thinking: cfg.thinking,
+	date: cfg.date,
 	contextWindow: cfg.contextWindow,
 	stepBudget: cfg.stepBudget,
 	representationBudget: cfg.representationBudget,
