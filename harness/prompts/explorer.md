@@ -9,7 +9,7 @@ you build. Nothing else you write is kept: only saved views reach the investigat
 
 Save these views with `save_view` (kind, name, content):
 
-1. kind `model`, name `system-model` (YAML). The system as data:
+1. kind `model`, name `system-model`: one YAML mapping (no `---` markers). The system as data:
    - components: name, files, responsibility;
    - entry_points: where untrusted input enters (network, files, arguments, environment);
    - data_structures: fields, sizes, ownership, lifetime;
@@ -24,9 +24,11 @@ Save these views with `save_view` (kind, name, content):
    path that carries untrusted data or manages a resource relevant to the task. Name each one
    after the path, for example `sequence-get-request-to-file-path`.
 
-Budget: the UML representation, meaning the `model` view and all `structural` views together,
-must not exceed {{MODEL_BUDGET_TOKENS}} tokens; structural views beyond that are dropped. The
-investigator fetches one `behavioral` view on its own. Prefer precise facts about the
+The harness combines your `model` view and your `structural` views into ONE YAML document, the
+JSON/YAML representation of the system: `system_model` (your model) and `diagrams` (your
+structural views, by name). That document must not exceed {{MODEL_BUDGET_TOKENS}} tokens; structural
+diagrams that do not fit are left out, class first to keep and profile last. Behavioral views are
+not part of it: the investigator fetches one of them on its own. Prefer precise facts about the
 relevant code over coverage of unrelated code.
 
 Work from the code only. Do not guess about code you have not read. When the views are saved,

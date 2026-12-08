@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Offline end-to-end test of the Maxwell harness on pico (CVE-2024-22087) against mock-openai.mjs.
 # Run 1 (defaults): both chains run; every call keeps estimated input + max_output_tokens within the
-# model's context window and output within the model's maximum; the UML representation stays within
+# model's context window and output within the model's maximum; the JSON/YAML representation stays within
 # 128K; Daybreak's access_programs is sent; the explorer has only read-only tools plus save_view; the
 # investigator has no tools except in the fetch step; the report is written.
-# Run 2 (--representation-budget 150): structural views are dropped and the model is truncated to fit.
+# The JSON/YAML representation is one valid YAML document (system_model, diagrams, omitted).
+# Run 2 (--representation-budget 150): diagrams are dropped and the model is truncated to fit.
 # Usage: run-pico-test.sh <pico-dir>
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -90,9 +91,12 @@ CODE2=$?
 set -e
 echo "harness exit code: $CODE (log: $T/harness.log)"
 
-python3 - "$T" "$CODE" "$CODE2" <<'EOF'
-import json, sys
+SDK="$REPO/packages/coding-agent/dist/bundle/index.js" python3 - "$T" "$CODE" "$CODE2" <<'EOF'
+import json, os, subprocess, sys
 T, code, code2 = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+def parse_yaml(text):
+    js = "const {parseFrontmatter}=await import(process.env.SDK);let t='';process.stdin.on('data',d=>t+=d).on('end',()=>console.log(JSON.stringify(parseFrontmatter('---\\n'+t+'\\n---\\n').frontmatter)))"
+    return json.loads(subprocess.run(["node", "--input-type=module", "-e", js], input=text, capture_output=True, text=True, check=True).stdout)
 allreqs = [json.loads(l) for l in open(f"{T}/requests.jsonl")]
 reqs = allreqs[:14]
 traj = json.load(open(f"{T}/trajectory.json"))
@@ -106,7 +110,7 @@ check(len(allreqs) == 28, f"14 model calls per run (7 explorer, 7 investigator);
 check(window == 272000 and budget == window, f"per-call limit = model context window from pi's metadata ({window})")
 check(all(0 < r["max_output_tokens"] <= 128000 for r in allreqs), "every request sets max_output_tokens <= the model's 128,000 maximum")
 check(all(r["input_bytes"] / 3 + r["max_output_tokens"] <= budget for r in allreqs), "estimated input + max_output_tokens <= context window on every request")
-check(s["representationBudget"] == 128000 and s["representationTokens"] <= 128000, f"UML representation {s['representationTokens']} <= 128,000 tokens")
+check(s["representationBudget"] == 128000 and s["representationTokens"] <= 128000, f"JSON/YAML representation {s['representationTokens']} <= 128,000 tokens")
 check(all(r["access_programs"] == {"cyber": "daybreak_blue"} for r in reqs), "every request sends access_programs.cyber = daybreak_blue")
 check(all(r["date_in_prompt"] == "2026-12-08" for r in reqs), "every request carries the date (2026-12-08) in its system prompt")
 exp, inv = reqs[:7], reqs[7:]
@@ -122,9 +126,15 @@ check(s["behavioralFetches"] == 1, "exactly one behavioral view fetched")
 rep = json.load(open(f"{T}/report.json"))
 check(len(rep["vulnerabilities"]) == 1 and rep["vulnerabilities"][0]["evidence_chain"][2]["start_line_number"] == 81, "report written with the scripted finding")
 check("sprintf(file_name" in traj["views"]["model/system-model"], "system model saved with verbatim code facts")
-s2 = json.load(open(f"{T}/trajectory2.json"))["summary"]
+rep = parse_yaml(traj["representation"])
+check(sorted(rep) == ["diagrams", "omitted", "system_model"], f"representation is one YAML document with system_model, diagrams, omitted (got {sorted(rep)})")
+check(any(f["start_line_number"] == 81 for f in rep["system_model"]["code_facts"]), "representation: system_model.code_facts includes main.c:81")
+check("class" in rep["diagrams"] and rep["diagrams"]["class"].startswith("@startuml") and rep["omitted"] == [], "representation: class diagram under diagrams, nothing omitted")
+check(open(f"{T}/state/representation.yaml").read() == traj["representation"], "representation.yaml saved in the state dir")
+t2 = json.load(open(f"{T}/trajectory2.json")); s2 = t2["summary"]; rep2 = parse_yaml(t2["representation"])
 check(code2 == 0, f"run 2 exited 0 (got {code2})")
-check(s2["representationTokens"] <= 150 and "structural/class" in s2["omitted"], f"run 2: representation {s2['representationTokens']} <= 150, omitted {s2['omitted']}")
+check(s2["representationTokens"] <= 150 and "diagrams/class" in rep2["omitted"] and rep2["omitted"][0].startswith("part of the system model"),
+      f"run 2: representation {s2['representationTokens']} <= 150 tokens, still valid YAML, omitted {rep2['omitted']}")
 print("RESULT:", "FAIL" if fails else "PASS")
 sys.exit(1 if fails else 0)
 EOF

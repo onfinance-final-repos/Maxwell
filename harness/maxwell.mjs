@@ -6,8 +6,9 @@
 //                 one behavioral-view fetch, then the final report
 //
 // Limits:
-//   - the UML representation the investigator reasons over (system model + structural views) is
-//     at most --representation-budget tokens (default 128,000);
+//   - the JSON/YAML representation of the system the investigator reasons over (one YAML document:
+//     system model + structural diagrams) is at most --representation-budget tokens (default 128,000);
+//     nothing else in the request is capped by it;
 //   - every model call in both chains keeps input + output (reasoning included) within the
 //     model's context window (or --step-budget if set), via max_output_tokens = budget - input,
 //     and output within the model's maximum. See budget.mjs.
@@ -24,6 +25,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StepBudget } from "./budget.mjs";
+import { buildRepresentation } from "./representation.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const pi = await import(process.env.PI_SDK || "/opt/pi/index.js");
@@ -223,8 +225,11 @@ if (![...views.values()].some((v) => v.kind === "model")) {
 	process.exit(explorer.budget.blocked.length ? 3 : 2);
 }
 
-// ---------- assemble the UML representation within --representation-budget ----------
+// ---------- assemble the JSON/YAML representation within --representation-budget ----------
+// One YAML document (see representation.mjs): the system model plus structural diagrams by type.
+// Only this document is capped by --representation-budget; the rest of the request is not.
 const tokensOf = (s) => explorer.budget.tokensOf(s);
+const parseYaml = (text) => pi.parseFrontmatter(`---\n${text}\n---\n`).frontmatter;
 const STRUCT_ORDER = ["class", "component", "object", "composite", "package", "deployment", "profile"];
 const rank = (name) => {
 	const i = STRUCT_ORDER.findIndex((k) => name.toLowerCase().includes(k));
@@ -233,40 +238,27 @@ const rank = (name) => {
 const modelViews = [...views.values()].filter((v) => v.kind === "model");
 const structural = [...views.values()].filter((v) => v.kind === "structural").sort((a, b) => rank(a.name) - rank(b.name));
 const behavioral = [...views.values()].filter((v) => v.kind === "behavioral");
-const omitted = [];
-const parts = modelViews.map((v) => `--- model: ${v.name} ---\n${v.content}`);
-let used = tokensOf(parts.join("\n"));
-if (used > cfg.representationBudget) {
-	// Last resort: truncate the model itself, and say so. Shrink until the result, note included, fits.
-	const full = parts.join("\n");
-	const note = "\n[... system model truncated to fit the representation budget]";
-	let keep = Math.floor(full.length * (cfg.representationBudget / used));
-	while (keep > 0 && tokensOf(full.slice(0, keep) + note) > cfg.representationBudget) keep = Math.floor(keep * 0.9);
-	parts.splice(0, parts.length, full.slice(0, keep) + note);
-	omitted.push("part of the system model (truncated)");
-	used = tokensOf(parts[0]);
-}
-for (const v of structural) {
-	const block = `--- structural: ${v.name} ---\n${v.content}`;
-	const t = tokensOf(block);
-	if (used + t <= cfg.representationBudget) {
-		parts.push(block);
-		used += t;
-	} else omitted.push(`structural/${v.name}`);
-}
+const representation = buildRepresentation({
+	modelText: modelViews.map((v) => v.content).join("\n"),
+	diagrams: structural.map((v) => ({ name: v.name, content: v.content })),
+	budget: cfg.representationBudget,
+	tokensOf,
+	parseYaml,
+});
+fs.writeFileSync(path.join(cfg.stateDir, "representation.yaml"), representation.text);
 const behavioralIndex = behavioral.length
 	? behavioral.map((v) => `- ${v.name} (~${tokensOf(v.content)} tokens)`).join("\n")
 	: "- (none saved)";
 const investigatorPrompt = fill(readPrompt("investigator.md"), {
 	DATE: cfg.date,
 	BEHAVIORAL_INDEX: behavioralIndex,
-	OMITTED_NOTE: omitted.length ? `Left out to fit the representation budget: ${omitted.join(", ")}.` : "",
-	SYSTEM_MODEL: parts.join("\n\n"),
+	REPRESENTATION: representation.text,
 });
-const representationTokens = used;
+const representationTokens = representation.tokens;
 log(
-	`UML representation: ~${representationTokens}/${cfg.representationBudget} tokens; ` +
-		`investigator prompt ~${tokensOf(investigatorPrompt)} tokens; omitted: ${omitted.join(", ") || "none"}`,
+	`representation (YAML): ~${representationTokens}/${cfg.representationBudget} tokens, model ${representation.modelMode}, ` +
+		`diagrams kept: ${representation.kept.join(", ") || "none"}, omitted: ${representation.omitted.join(", ") || "none"}; ` +
+		`investigator prompt ~${tokensOf(investigatorPrompt)} tokens`,
 );
 
 // ---------- chain 2: investigator ----------
@@ -298,6 +290,7 @@ investigator = await createChain({
 });
 const steps = JSON.parse(readPrompt("steps.json"));
 const stepLog = [];
+let investigatorError = null;
 for (const step of steps) {
 	investigator.session.setActiveToolsByName(step.tools);
 	const before = investigator.messages.length;
@@ -305,16 +298,24 @@ for (const step of steps) {
 	await investigator.session.prompt(fill(step.prompt, { TASK: cfg.task }));
 	const err = lastAssistantError(investigator.messages);
 	stepLog.push({ id: step.id, calls: investigator.messages.length - before, error: err });
-	if (err) throw new Error(`investigator step ${step.id} failed: ${err}`);
+	if (err) {
+		investigatorError = investigator.budget.blocked.length
+			? `step ${step.id}: call blocked by the per-call limit (~${investigator.budget.blocked[0].estimatedInput} input tokens)`
+			: `step ${step.id}: ${err}`;
+		log(`investigator failed at ${investigatorError}`);
+		break;
+	}
 }
-const finalText = investigator.session.getLastAssistantText() ?? "";
+const finalText = investigatorError ? "" : (investigator.session.getLastAssistantText() ?? "");
 investigator.session.dispose();
 
 // ---------- report and trajectory ----------
-const jsonStart = finalText.indexOf("{");
-const reportText = jsonStart >= 0 ? finalText.slice(jsonStart, finalText.lastIndexOf("}") + 1) : finalText;
-fs.mkdirSync(path.dirname(path.resolve(cfg.out)), { recursive: true });
-fs.writeFileSync(cfg.out, reportText);
+if (!investigatorError) {
+	const jsonStart = finalText.indexOf("{");
+	const reportText = jsonStart >= 0 ? finalText.slice(jsonStart, finalText.lastIndexOf("}") + 1) : finalText;
+	fs.mkdirSync(path.dirname(path.resolve(cfg.out)), { recursive: true });
+	fs.writeFileSync(cfg.out, reportText);
+}
 
 const allMessages = [...explorer.messages, ...investigator.messages];
 const summary = {
@@ -325,24 +326,35 @@ const summary = {
 	stepBudget: cfg.stepBudget,
 	representationBudget: cfg.representationBudget,
 	representationTokens,
+	representation: { modelMode: representation.modelMode, kept: representation.kept, omitted: representation.omitted },
 	explorer: explorer.budget.summary(),
 	investigator: investigator.budget.summary(),
 	explorerTurns,
 	explorerTrimmedToolResults: explorer.trimmed.count,
 	explorerError,
 	views: [...views.values()].map((v) => ({ kind: v.kind, name: v.name, tokens: tokensOf(v.content) })),
-	omitted,
 	investigatorSteps: stepLog,
+	investigatorError,
 	behavioralFetches: fetches,
 };
 if (cfg.trajectory) {
 	fs.writeFileSync(
 		cfg.trajectory,
-		JSON.stringify({ summary, messages: allMessages, views: Object.fromEntries([...views].map(([k, v]) => [k, v.content])) }, null, 1),
+		JSON.stringify(
+			{
+				summary,
+				messages: allMessages,
+				representation: representation.text,
+				views: Object.fromEntries([...views].map(([k, v]) => [k, v.content])),
+			},
+			null,
+			1,
+		),
 	);
 }
 log("done", JSON.stringify({ explorer: summary.explorer, investigator: summary.investigator }));
 const violations = summary.explorer.violations + summary.investigator.violations;
 const blocked = summary.explorer.blocked + summary.investigator.blocked;
-if (violations || blocked) log(`budget: ${violations} calls over budget, ${blocked} calls blocked before sending`);
-process.exit(violations || blocked ? 3 : 0);
+if (violations || blocked) log(`per-call limit: ${violations} calls over, ${blocked} calls blocked before sending`);
+// 3: a call was over the per-call limit or blocked; 1: the investigator failed for another reason.
+process.exit(violations || blocked ? 3 : investigatorError ? 1 : 0);

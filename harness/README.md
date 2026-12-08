@@ -1,8 +1,8 @@
 # Maxwell harness
 
-Our own harness on pi's SDK: two chains with separate prompts, tools and context, a 128K-token
-limit on the UML representation the investigator reasons over, and every call kept within the
-model's context window.
+Our own harness on pi's SDK: two chains with separate prompts, tools and context. The investigator
+reasons over one **JSON/YAML representation of the system**, capped at 128K tokens; the rest of
+each request and the output can use the model's full context window.
 
 ```
 explorer      reasoning -> tool call -> tool result -> ... -> saved views
@@ -14,14 +14,34 @@ investigator  reasoning x4 -> tool call (one behavioral view) -> tool result -> 
 
 ## Limits
 
-**UML representation: at most `--representation-budget` tokens (default 128,000).** This is what
-the investigator reasons over in every step: the `system-model` view plus the structural UML views
-(class, object, component, composite, deployment, package, profile).
+**JSON/YAML representation of the system: at most `--representation-budget` tokens (default
+128,000).** This is the only part of the request with this limit. It is one YAML document, built
+by `representation.mjs` from the explorer's views and parsed before use, so it is always valid
+YAML:
+
+```yaml
+# JSON/YAML representation of the system under review, built by the Maxwell explorer.
+system_model:            # the explorer's system-model view: components, entry points,
+  components: [...]      # data structures, functions, code_facts (exact source lines)
+  code_facts: [...]
+diagrams:                # structural PlantUML diagrams by type
+  "class": |2-
+    @startuml ... @enduml
+  "component": |2-
+    @startuml ... @enduml
+omitted: []              # what was left out to fit the limit
+```
 
 - The explorer is told the limit.
-- When the views exceed it, structural views are left out in the order profile, deployment,
-  package, composite, object, component, class. As a last resort the system model itself is
-  truncated. The investigator's prompt says what was left out.
+- Diagrams are kept in priority order (class, component, object, composite, package, deployment,
+  profile), each only if the whole document, `omitted` list included, still fits. A large diagram
+  can therefore be left out while a smaller, lower-priority one is kept.
+- If the model alone does not fit, a prefix of it is kept under `system_model_truncated` and every
+  diagram is left out. If the model is not a valid YAML mapping, it is kept as text under
+  `system_model_text`. `omitted` records what was left out in every case.
+- Behavioral diagrams are not part of the representation: the investigator fetches one in its tool
+  call, limited only by what is left of that call.
+- Saved as `representation.yaml` in the state directory and in the trajectory.
 
 **Every model call: input plus output within the model's context window.** Reasoning counts as
 output. The window comes from pi's model metadata, for example 272K for `gpt-6-sol` and 1.05M for
@@ -33,8 +53,9 @@ output. The window comes from pi's model metadata, for example 272K for `gpt-6-s
 - The estimate is conservative (3 bytes per token) and is recalibrated from the provider's reported
   usage after each call. The reported input + output of each call is recorded and checked.
 - If the input alone leaves less than `--min-output` (default 16,000) tokens, the call is **blocked
-  before it is sent** and the harness exits with code 3. It also exits with code 3 when any call's
-  reported total exceeds the limit.
+  before it is sent** and the harness exits with code 3, in either chain. It also exits with code 3
+  when any call's reported total exceeds the limit. A blocked investigator step writes the
+  trajectory with the error and no report.
 - The explorer blanks its oldest tool results when a request would not fit. Saved views are kept,
   and files can be read again.
 - The one fetched behavioral view is truncated to what is left of the next call's limit.
@@ -57,9 +78,10 @@ output. The window comes from pi's model metadata, for example 272K for `gpt-6-s
 overestimates. After each call, `ρ ← max(ρ, 1.05 · I / bytes(request))`. Since `ρ` never decreases,
 `t(x) ≥` real tokens for text like that already seen, and every check below is made with `t`.
 
-**Representation.** `R = t(model) + Σ t(view)` over the kept structural views. A view `v` is kept, in
-priority order, only if `R + t(v) ≤ B_R`. If the model alone exceeds `B_R`, it is cut to a prefix of
-`k` characters, shrinking `k ← 0.9k` until `t(prefix + note) ≤ B_R`. So `R ≤ B_R`.
+**Representation.** `R = t(document)`, the estimate of the whole YAML document (header, model,
+kept diagrams and `omitted` list). A diagram is kept, in priority order, only if the document with
+it still has `R ≤ B_R`. If the model alone exceeds `B_R`, a prefix of `k` characters is kept,
+shrinking `k ← 0.9k` until the document fits. So `R ≤ B_R`.
 
 **Each call.** Before sending:
 
@@ -89,8 +111,8 @@ behavioral view is cut to `W − m − I_last − 4,000`, where `I_last` is the 
 
 | Kind | Content | Seen by the investigator |
 |---|---|---|
-| `model` | `system-model` YAML: components, entry points, data structures, functions, and `code_facts` (verbatim source lines with file and line) | always, in the prompt |
-| `structural` | PlantUML class, object, component, composite, deployment, package, profile | in the prompt, within `--representation-budget` |
+| `model` | `system-model` YAML: components, entry points, data structures, functions, and `code_facts` (verbatim source lines with file and line) | as `system_model` in the representation |
+| `structural` | PlantUML class, object, component, composite, deployment, package, profile | under `diagrams` in the representation, within `--representation-budget` |
 | `behavioral` | PlantUML sequence, activity, state, timing per relevant code path | one, by name, through `get_behavior_view` |
 
 Investigator steps are in `prompts/steps.json`: orient, hypothesize, test, decide, fetch, conclude.
@@ -111,11 +133,20 @@ budget record, the saved views, and a summary (max call total, violations, block
 
 ## Test (offline)
 
-`test/run-pico-test.sh <pico-dir>` runs both chains on pico (CVE-2024-22087) against
-`test/mock-openai.mjs`, a mock of the streaming Responses API, and checks every request: the
-per-call limit and output cap, the 128K representation limit, Daybreak access program, the tools
-each step declares, the date in every prompt, one behavioral fetch, and the report. A second run with a tiny
-`--representation-budget` checks that views are left out to fit.
+Both scripts run against `test/mock-openai.mjs`, a mock of the streaming Responses API that records
+every request.
+
+- `test/run-pico-test.sh <pico-dir>`: both chains on pico (CVE-2024-22087). Checks every request
+  (per-call limit and output cap, Daybreak access program, the date, the tools each step declares),
+  that the representation is one valid YAML document within 128K with `system_model`, `diagrams`
+  and `omitted`, one behavioral fetch, and the report. A second run with a tiny
+  `--representation-budget` checks that diagrams are left out and the model truncated, and that the
+  document is still valid YAML.
+- `test/run-edge-tests.sh <pico-dir>`: explorer trimming under a 20K per-call limit; a task larger
+  than the limit blocked with zero requests sent (exit 3); an investigator call blocked when its
+  history outgrows the limit (exit 3, trajectory kept, no report); invalid limits refused at
+  startup; and the `representation.mjs` unit tests (`test/representation.test.mjs`).
+
 Fetch pico with:
 
 ```bash
