@@ -10,17 +10,19 @@ explorer      reasoning -> tool call -> tool result -> ... -> saved views (model
               later: tests each behavioral diagram the investigator saves, against the code
 
 investigator  one run on the task: reasoning -> save_behavior_view (a behavioral diagram of the
-              path it believes creates a vulnerability; the explorer tests it) -> tool result
-              (the test result) -> ... as often as needed -> report.
-              No harness-imposed steps; no repository access
+              path it believes creates a vulnerability; the explorer tests it) -> next call sees
+              the list of tested diagrams -> ... as often as needed -> report.
+              No harness-imposed steps; no repository access; earlier turns not carried
 ```
 
 Each investigator request carries only: our system prompt (static instructions, then the JSON/YAML
-representation), the small tool list (`save_behavior_view`), and the standard user prompt (the
-task). Within the run, later requests add the model's own reasoning, tool calls and tool results,
-which it needs to continue. There is no date, no earlier chats, no step prompts and no skill
-snippets. The system prompt describes what a vulnerability chain is and the rules for the report;
-it does not prescribe steps.
+representation), the small tool list (`save_behavior_view`), the standard user prompt (the task),
+and, once it has saved a diagram, one list of every diagram it saved in this run with the
+explorer's test result for each. **The run's own turns are not carried**: before every call the
+harness rewrites the context (pi's `context` hook) to just the task and that list, so no earlier
+reasoning, tool call or tool result reaches the model. There is also no date, no earlier chats, no
+step prompts and no skill snippets. The system prompt describes what a vulnerability chain is and
+the rules for the report, tells the model that the list is its record, and does not prescribe steps.
 
 **Behavioral diagrams come from the investigator.** When it has a candidate chain, it writes a
 PlantUML sequence, activity, state or timing diagram of how the vulnerability is created and calls
@@ -28,8 +30,9 @@ PlantUML sequence, activity, state or timing diagram of how the vulnerability is
 directory) and sends it to the explorer session, which still has its context and its read-only
 tools, as a test request (`prompts/verify.md`). The explorer checks each step against the code and
 replies HOLDS / DOES NOT HOLD / CANNOT TELL with file and line, ending with `Overall: confirmed`,
-`refuted` or `partly confirmed`. That reply is the tool result. The investigator can revise and
-save again as often as it needs. The explorer cannot save views while testing.
+`refuted` or `partly confirmed`. The diagram and that reply are appended to the investigator's list
+of tested diagrams, which is what its next call sees. The investigator can revise and save again as
+often as it needs. The explorer cannot save views while testing.
 
 ## Limits
 
@@ -75,10 +78,11 @@ output. The window comes from pi's model metadata, for example 272K for `gpt-6-s
   before it is sent** and the harness exits with code 3, in either chain. It also exits with code 3
   when any call's reported total exceeds the limit. A blocked investigator step writes the
   trajectory with the error and no report.
-- The explorer blanks its oldest tool results when a request would not fit. Saved views are kept,
-  and files can be read again.
-- Each test result is truncated to what is left of the next investigator call's limit, and the
-  investigator, like the explorer, blanks its oldest tool results when a request would not fit.
+- The explorer blanks, oldest first, its tool results, then its earlier test requests (never the
+  latest), then the reasoning in its earlier replies, when a request would not fit. Saved views are
+  kept, and files can be read again.
+- The investigator's list of tested diagrams is kept within what is left of each call: if it would
+  not fit, its oldest entries are reduced to their name and verdict.
 - Safety stops on runaway runs, which do not shape the work: `--investigator-max-turns` (default
   30; a run stopped this way exits with code 1 and no report), `--explorer-max-turns` (default 30,
   building views) and `--verify-max-turns` (default 12, per test; the investigator is told when a
@@ -92,7 +96,9 @@ harness keeps the longest possible prefix identical:
 
 - **Order of each investigator request:** tool list, then the system prompt (static instructions,
   identical for every run; then the representation, identical for every call on this system), then
-  the task, then the run's own turns. pi appends a `<cwd>` section to every system prompt; the
+  the task, then the list of tested diagrams, which only grows at its end, so the earlier part of it
+  is also served from the cache. The run's own turns are not sent. pi appends a `<cwd>` section to
+  every system prompt; the
   investigator gets a fixed empty directory (`maxwell-investigator` next to the state directory), so
   that section never names the repository.
 - **Nothing time-dependent before the representation:** no date, no token counts. The only list that
@@ -150,10 +156,10 @@ max_output = min(128,000, 272,000 − 137,800 − 1,000) = 128,000
 I + O ≤ 137,800 + 128,000 = 265,800 ≤ 272,000
 ```
 
-**Other rules.** At startup, `B_R ≤ W − m − 8,000` or the run is refused. Both chains keep their
-history within `W − m − t(system prompt) − 6,000` by blanking the oldest tool results. A test result
-returned to the investigator is cut to `W − m − I_last − 4,000`, where `I_last` is the previous
-investigator call's input.
+**Other rules.** At startup, `B_R ≤ W − m − 8,000` or the run is refused. The explorer keeps its
+history within `W − m − t(system prompt) − 6,000` by blanking old content (see Limits). The
+investigator's list of tested diagrams is kept within `W − m − t(system prompt) − t(task) − 6,000`
+by reducing its oldest entries to name and verdict.
 
 ## Views
 
@@ -190,14 +196,16 @@ every request.
   that the explorer cannot save behavioral views; that the representation is one valid YAML document
   within 128K with `system_model`, `diagrams` and `omitted`; that the first investigator request holds
   only the system prompt, the tool and the task; that the investigator saves two diagrams in one run,
-  each is sent to the explorer as a test request and its result (refuted, then confirmed) comes back
-  as the tool result; prefix caching (each chain's system prompt identical on every call, static
+  each is sent to the explorer as a test request, and no later investigator request carries the
+  run's own turns: each is the task plus the list of tested diagrams (v1 refuted, then v1 and v2
+  confirmed), append-only; prefix caching (each chain's system prompt identical on every call, static
   instructions before the representation, one stable `prompt_cache_key` per chain); and the report.
   A second run with a tiny `--representation-budget` checks that diagrams are left out and the model
   truncated, and that the document is still valid YAML.
 - `test/run-edge-tests.sh <pico-dir>`: explorer trimming under a 20K per-call limit; a task larger
-  than the limit blocked with zero requests sent (exit 3); an investigator call blocked when its own
-  reasoning outgrows the limit (exit 3, trajectory kept, no report); a run stopped by
+  than the limit blocked with zero requests sent (exit 3); long reasoning on every save not reaching
+  later requests; tested diagrams too large for the per-call limit (investigator list reduced, explorer
+  trims its earlier test requests, no call over the limit); a run stopped by
   `--investigator-max-turns` (exit 1, no report); an explorer test that runs out of turns (the
   investigator is told, the run continues); the explorer trying to save a view while testing
   (refused); invalid limits refused at startup; and the `representation.mjs` unit tests

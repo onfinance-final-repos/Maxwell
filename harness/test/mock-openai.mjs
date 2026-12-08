@@ -52,7 +52,7 @@ http
 						return dev ? (typeof dev.content === "string" ? dev.content : (dev.content ?? []).map((c) => c.text ?? "").join("")) : "";
 					})(),
 					tool_outputs: (payload.input ?? []).filter((it) => it.type === "function_call_output").map((it) => (typeof it.output === "string" ? it.output : JSON.stringify(it.output)).slice(0, 400)),
-					user_texts: (payload.input ?? []).filter((it) => it.role === "user").map((it) => (typeof it.content === "string" ? it.content : (it.content ?? []).map((c) => c.text ?? "").join("")).slice(0, 300)),
+					user_texts: (payload.input ?? []).filter((it) => it.role === "user").map((it) => (typeof it.content === "string" ? it.content : (it.content ?? []).map((c) => c.text ?? "").join("")).slice(0, 4000)),
 					date_in_prompt: (JSON.stringify(payload.input ?? []).match(/Current date: (\d{4}-\d{2}-\d{2})/) ?? [])[1] ?? null,
 					instructions_head: String(payload.instructions ?? payload.input?.[0]?.content ?? "").slice(0, 60),
 					scripted: item ? (item.call ? `call:${item.call.name}` : "text") : "EXHAUSTED",

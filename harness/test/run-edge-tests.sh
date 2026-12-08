@@ -2,8 +2,11 @@
 # Offline edge-case tests for the Maxwell harness, against mock-openai.mjs:
 #   A  explorer history over a 20K per-call limit (160 KB file): oldest tool output trimmed, no call over
 #   B  task larger than the per-call limit: explorer call blocked, zero requests sent, exit 3
-#   C  investigator history (its own reasoning across many saved diagrams) outgrows the per-call
-#      limit: call blocked, exit 3, trajectory kept, no report
+#   C  investigator with long reasoning on every save: its reasoning is not carried between calls, so
+#      its input does not grow with it; the run finishes with the report
+#   J  tested diagrams larger than the per-call limit: the investigator's oldest list entries are
+#      reduced to name and verdict, the explorer trims its earlier test requests, no call over the
+#      limit in either chain, report written
 #   G  investigator that never finishes: stopped by --investigator-max-turns, exit 1, no report
 #   H  explorer test that runs out of turns: the investigator is told and still writes the report
 #   I  explorer trying to save a view while testing: refused, test result still returned
@@ -56,9 +59,11 @@ small = [{"call": {"name": "save_view", "arguments": {"kind": "model", "name": "
 save = {"call": {"name": "save_behavior_view", "arguments": {"name": "seq", "content": "@startuml\nA -> B\n@enduml"}}, "output_tokens": 300}
 verdict = {"text": "Step 1 HOLDS.\nOverall: confirmed", "output_tokens": 200}
 final = {"text": "{\"analysis\": \"none\", \"vulnerabilities\": []}", "output_tokens": 300}
-# Each investigator turn's reasoning (~12 KB) is replayed in later requests, so its history outgrows a
-# 30K limit; each save is followed by the explorer's test reply.
-json.dump(small + [dict(save, reasoning="analysis " * 1300), verdict] * 15, open(f"{T}/c.json", "w"))
+# C: ~12 KB of reasoning on every save; it must not reach later requests.
+json.dump(small + [dict(save, reasoning="analysis " * 1300), verdict] * 6 + [final], open(f"{T}/c.json", "w"))
+# J: each saved diagram is ~20 KB, so the list outgrows a 30K per-call limit.
+big = {"call": {"name": "save_behavior_view", "arguments": {"name": "big", "content": "@startuml\n" + "A -> B: step\n" * 1600 + "@enduml"}}, "output_tokens": 300}
+json.dump(small + [big, verdict] * 5 + [final], open(f"{T}/j.json", "w"))
 json.dump(small + [save, verdict] * 5, open(f"{T}/g.json", "w"))
 # H: the explorer keeps reading during the test and hits --verify-max-turns 1.
 json.dump(small + [save, {"call": {"name": "read", "arguments": {"path": "main.c"}}, "output_tokens": 100}, final], open(f"{T}/h.json", "w"))
@@ -87,16 +92,28 @@ check '[ $CODE -eq 3 ]' "B: exit 3 (got $CODE)"
 check '[ "$(wc -l < "$REQ" | tr -d " ")" = 0 ]' "B: zero requests reached the API"
 check 'grep -q "explorer#1 BLOCKED" "$T/b.log"' "B: blocked call logged"
 
-echo "== C: investigator history outgrows the per-call limit"
+echo "== C: investigator reasoning is not carried between calls"
 start_mock "$T/c.json"
 harness --task "$T/task.txt" --out "$T/c-report.json" --state-dir "$T/sc" --trajectory "$T/c-traj.json" \
 	--step-budget 30000 --min-output 4000 --representation-budget 6000 2> "$T/c.log"
 CODE=$?
 stop_mock
-check '[ $CODE -eq 3 ]' "C: exit 3 (got $CODE)"
-check 'grep -q "investigator#.* BLOCKED" "$T/c.log"' "C: blocked investigator call logged"
-check '[ "$(summary "$T/c-traj.json" "\"blocked by the per-call limit\" in (s[\"investigatorError\"] or \"\")")" = True ]' "C: trajectory written with the blocking error"
-check '[ ! -e "$T/c-report.json" ]' "C: no report written"
+check '[ $CODE -eq 0 ] && [ -e "$T/c-report.json" ]' "C: exit 0 and report written (got $CODE)"
+check '[ "$(python3 -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1])]; inv=[x for x in r if \"save_behavior_view\" in x[\"declared_tools\"]]; print(len(inv) == 7 and not any(\"reasoning\" in x[\"item_types\"] for x in inv) and max(x[\"input_bytes\"] for x in inv) - inv[0][\"input_bytes\"] < 6000)" "$REQ")" = True ]' \
+	"C: 7 investigator calls, none carries reasoning, input grows only by the short list (< 6 KB)"
+
+echo "== J: list of tested diagrams outgrows the per-call limit"
+start_mock "$T/j.json"
+harness --task "$T/task.txt" --out "$T/j-report.json" --state-dir "$T/sj" --trajectory "$T/j-traj.json" \
+	--step-budget 30000 --min-output 4000 --representation-budget 6000 2> "$T/j.log"
+CODE=$?
+stop_mock
+check '[ $CODE -eq 0 ] && [ -e "$T/j-report.json" ]' "J: exit 0 and report written (got $CODE)"
+check 'grep -q "left out to fit the per-call limit" "$REQ"' "J: oldest entries reduced to name and verdict"
+check '[ "$(summary "$T/j-traj.json" "s[\"investigatorLedgerCompactedEntries\"] > 0 and s[\"investigator\"][\"violations\"] == 0 and s[\"investigator\"][\"blocked\"] == 0 and s[\"investigator\"][\"maxCallTotal\"] <= 30000")" = True ]' \
+	"J: no investigator call over 30,000, none blocked"
+check '[ "$(summary "$T/j-traj.json" "s[\"explorer\"][\"blocked\"] == 0 and s[\"explorer\"][\"violations\"] == 0 and s[\"explorer\"][\"maxCallTotal\"] <= 30000")" = True ] && grep -q "earlier test request removed to fit the per-call limit" "$REQ"' \
+	"J: explorer stays within 30,000 by trimming its earlier test requests"
 
 echo "== G: investigator that never writes a report"
 start_mock "$T/g.json"

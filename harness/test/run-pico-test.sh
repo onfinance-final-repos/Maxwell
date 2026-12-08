@@ -5,9 +5,11 @@
 # 128K; Daybreak's access_programs is sent; no date anywhere; the explorer has only read-only tools plus
 # save_view and cannot save behavioral views; the investigator is one run on the task whose first request
 # holds only the system prompt (static instructions + representation), save_behavior_view and the task;
-# it saves two behavioral diagrams, the explorer tests each against the code (refuted, then confirmed),
-# and the results come back as tool results; then the report. Prefix caching: each chain's system prompt
-# is identical on every call and each chain sends one stable prompt_cache_key.
+# it saves two behavioral diagrams, the explorer tests each against the code (refuted, then confirmed);
+# no investigator request carries the run's own turns (reasoning, tool calls, tool results): after the
+# first, each is the task plus the append-only list of saved diagrams with their test results; then the
+# report. Prefix caching: each chain's system prompt is identical on every call, each chain sends one
+# stable prompt_cache_key, and the list only grows at its end.
 # The JSON/YAML representation is one valid YAML document (system_model, diagrams, omitted).
 # Run 2 (--representation-budget 150): diagrams are dropped and the model is truncated to fit.
 # Usage: run-pico-test.sh <pico-dir>
@@ -126,9 +128,18 @@ first = inv[0]["item_types"]
 check(first.count("developer:developer") == 1 and first.count("user:user") == 1
       and not any(t in first for t in ("message:assistant", "function_call", "function_call_output", "reasoning")),
       f"first investigator request: only system prompt, tool and the task ({first})")
-check(inv[0]["user_texts"] == [open(f"{T}/task.txt").read()[:300]], "first investigator request: the user prompt is the standard task")
+task = open(f"{T}/task.txt").read()
+check(inv[0]["user_texts"] == [task], "first investigator request: the user prompt is the standard task")
 check(all(r["declared_tools"] == ["save_behavior_view"] for r in inv), "investigator: save_behavior_view declared on every request, nothing else")
-check(all(r["item_types"].count("developer:developer") == 1 and r["item_types"].count("user:user") == 1 for r in inv), "investigator: one run on one task")
+turn_items = ("message:assistant", "function_call", "function_call_output", "reasoning")
+check(all(not any(t in r["item_types"] for t in turn_items) for r in inv),
+      f"no investigator request carries the run's own turns ({[r['item_types'] for r in inv[1:]]})")
+check(all(r["item_types"].count("developer:developer") == 1 and r["user_texts"][0] == task for r in inv), "investigator: one run on one task, the task first")
+L1, L2 = inv[1]["user_texts"][1], inv[2]["user_texts"][1]
+check(len(inv[1]["user_texts"]) == 2 and L1.startswith("=== BEHAVIORAL DIAGRAMS YOU SAVED") and "[1] sequence-uri-to-file-name-v1 (overall: refuted)" in L1
+      and "Overall: refuted" in L1 and "[2]" not in L1, "second call: task + list with v1 and its test result (refuted)")
+check("[2] sequence-uri-to-file-name-v2 (overall: confirmed)" in L2 and "Overall: confirmed" in L2 and L2.startswith(L1),
+      "third call: list with v1 (refuted) and v2 (confirmed), append-only (the earlier list is a prefix)")
 check(all("EXPLORER of the Maxwell" not in r["system_text"] for r in inv), "investigator does not get the explorer prompt")
 # Prefix caching
 sys_inv = inv[0]["system_text"]
@@ -146,9 +157,6 @@ check({r["prompt_cache_key"] for r in inv} == {keys["investigator"]} and {r["pro
 # Investigator's behavioral diagrams, tested by the explorer
 check(all(r["user_texts"][-1].startswith("TEST REQUEST") for r in tests) and "sequence-uri-to-file-name-v1" in reqs[8]["user_texts"][-1],
       "explorer gets each diagram as a test request")
-o1, o2 = reqs[10]["tool_outputs"], reqs[12]["tool_outputs"]
-check(o1 and "Explorer's test result" in o1[-1] and "Overall: refuted" in o1[-1] and o2 and "Overall: confirmed" in o2[-1],
-      "investigator gets each explorer test result (refuted, then confirmed) as the tool result")
 bv = s["behaviorViews"]
 check([b["overall"] for b in bv] == ["refuted", "confirmed"] and [b["name"] for b in bv] == ["sequence-uri-to-file-name-v1", "sequence-uri-to-file-name-v2"],
       f"two diagrams saved and tested: {[(b['name'], b['overall']) for b in bv]}")

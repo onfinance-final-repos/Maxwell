@@ -7,7 +7,9 @@
 //   investigator  fresh session, no repository access; one run on the task: reasons over the
 //                 JSON/YAML representation, writes behavioral diagrams of candidate chains and
 //                 saves them with save_behavior_view (each is tested by the explorer), as often
-//                 as it needs, then writes the report
+//                 as it needs, then writes the report. Its earlier turns are not carried between
+//                 calls: each request is the system prompt, the task, and the list of diagrams it
+//                 saved with their test results
 //
 // Limits:
 //   - the JSON/YAML representation of the system the investigator reasons over (one YAML document:
@@ -18,8 +20,9 @@
 //     and output within the model's maximum. See budget.mjs.
 //
 // Prefix caching: every request starts with what does not change (tools, static instructions),
-// then the representation (the same for every investigator call on this system), then the task;
-// nothing time-dependent comes first. Each chain sends one stable prompt_cache_key.
+// then the representation (the same for every investigator call on this system), then the task,
+// then (investigator) the append-only list of tested diagrams; nothing time-dependent comes first.
+// Each chain sends one stable prompt_cache_key.
 //
 // Usage:
 //   node maxwell.mjs --cwd <repo> --task <task.txt> --out <report.json> --agent-dir <dir>
@@ -111,7 +114,7 @@ const text = (s) => ({ content: [{ type: "text", text: s }], details: {} });
 const objectSchema = (props, required) => ({ type: "object", properties: props, required, additionalProperties: false });
 
 // ---------- one chain = one pi session with its own prompt, tools, budget and hooks ----------
-async function createChain({ label, systemPrompt, tools, customTools, trimContext, promptCacheKey, cwd = cfg.cwd }) {
+async function createChain({ label, systemPrompt, tools, customTools, trimContext, rewriteContext, promptCacheKey, cwd = cfg.cwd }) {
 	const budget = new StepBudget({ stepBudget: cfg.stepBudget, minOutput: cfg.minOutput, maxOutputCap: cfg.maxOutput });
 	const messages = [];
 	const trimmed = { count: 0 };
@@ -130,22 +133,39 @@ async function createChain({ label, systemPrompt, tools, customTools, trimContex
 			}
 			return event.payload;
 		});
-		if (trimContext) {
-			// Keep each request under the limit by blanking the oldest tool results. The system
-			// prompt (and so the cached prefix) is never touched.
+		if (rewriteContext) {
+			api.on("context", (event) => ({ messages: rewriteContext(event.messages, budget) }));
+		} else if (trimContext) {
+			// Keep each request under the limit by blanking, oldest first: tool results, then earlier
+			// test requests (never the latest message), then the reasoning in earlier replies. The
+			// system prompt (and so the cached prefix) is never touched.
 			api.on("context", (event) => {
 				const limit = cfg.stepBudget - cfg.minOutput - budget.tokensOf(systemPrompt) - 6_000;
 				const msgs = event.messages;
 				let size = budget.tokensOf(JSON.stringify(msgs));
 				let n = 0; // event.messages is a fresh copy per call, so count per call
-				for (const m of msgs) {
-					if (size <= limit) break;
-					if (m.role !== "toolResult" || m.__trimmed) continue;
-					const before = budget.tokensOf(JSON.stringify(m.content));
-					m.content = [{ type: "text", text: "[older tool output removed to fit the per-call limit]" }];
-					m.__trimmed = true;
-					size -= before;
-					n++;
+				const lastIndex = msgs.length - 1;
+				const isTestRequest = (m) =>
+					m.role === "user" && (typeof m.content === "string" ? m.content : JSON.stringify(m.content)).includes("TEST REQUEST");
+				const passes = [
+					(m) => m.role === "toolResult" && !m.__trimmed,
+					(m, i) => i < lastIndex && isTestRequest(m) && !m.__trimmed,
+					(m, i) => i < lastIndex && m.role === "assistant" && (m.content ?? []).some((c) => c.type === "thinking"),
+				];
+				const blank = [
+					(m) => (m.content = [{ type: "text", text: "[older tool output removed to fit the per-call limit]" }]),
+					(m) => (m.content = [{ type: "text", text: "[earlier test request removed to fit the per-call limit]" }]),
+					(m) => (m.content = m.content.filter((c) => c.type !== "thinking")),
+				];
+				for (let p = 0; p < passes.length && size > limit; p++) {
+					msgs.forEach((m, i) => {
+						if (size <= limit || !passes[p](m, i)) return;
+						const before = budget.tokensOf(JSON.stringify(m));
+						blank[p](m);
+						m.__trimmed = true;
+						size -= before - budget.tokensOf(JSON.stringify(m));
+						n++;
+					});
 				}
 				trimmed.count = Math.max(trimmed.count, n);
 				return { messages: msgs };
@@ -287,17 +307,44 @@ log(
 
 // ---------- chain 2: investigator ----------
 // One run on the standard user prompt (the task). No harness-imposed steps. When it has a candidate
-// chain it writes a behavioral diagram and saves it; the explorer tests the diagram against the code
-// and the result comes back as the tool result. It may do this as often as it needs.
-const behaviorViews = []; // { name, content, test }
-let investigator; // assigned below; the tool reads its budget
+// chain it writes a behavioral diagram and saves it; the explorer tests the diagram against the code.
+// The run's own turns (reasoning, tool calls, tool results) are NOT carried between calls: before
+// every call the context is rewritten to the task plus one append-only list of the diagrams saved so
+// far with their test results, after the cached system prompt. It may save as often as it needs.
+const behaviorViews = []; // { name, content, test: { overall, calls, error, text } }
+let investigator; // assigned below
+let ledgerCompacted = 0;
+const LEDGER_HEADER =
+	"=== BEHAVIORAL DIAGRAMS YOU SAVED IN THIS RUN, WITH THE EXPLORER'S TEST RESULTS ===\n" +
+	"Your earlier reasoning is not kept between calls; this list is your record of what you tried.";
+const ledgerEntry = (b, i, compact) => {
+	const head = `[${i + 1}] ${b.name} (overall: ${b.test.overall ?? (b.test.error ? "not tested" : "unclear")})`;
+	if (compact) return `${head}\n[diagram and test result left out to fit the per-call limit]`;
+	const result = b.test.error ? `The explorer could not finish testing this diagram: ${b.test.error}` : b.test.text;
+	return `${head}\n${b.content}\nTest result:\n${result}`;
+};
+const ledgerText = (compactCount) =>
+	[LEDGER_HEADER, ...behaviorViews.map((b, i) => ledgerEntry(b, i, i < compactCount))].join("\n\n");
+const textOf = (m) => (typeof m.content === "string" ? m.content : (m.content ?? []).map((c) => c.text ?? "").join(""));
+// Context for every investigator call: [task, list of tested diagrams]. Oldest entries are reduced
+// to their name and verdict if the list would not fit the per-call limit.
+const rewriteInvestigatorContext = (messages, budget) => {
+	const task = messages.find((m) => m.role === "user");
+	if (!task || behaviorViews.length === 0) return task ? [task] : messages;
+	const limit = cfg.stepBudget - cfg.minOutput - budget.tokensOf(investigatorPrompt) - budget.tokensOf(textOf(task)) - 6_000;
+	let compact = 0;
+	let ledger = ledgerText(0);
+	while (budget.tokensOf(ledger) > limit && compact < behaviorViews.length) ledger = ledgerText(++compact);
+	ledgerCompacted = Math.max(ledgerCompacted, compact);
+	return [task, { ...task, content: [{ type: "text", text: ledger }] }];
+};
 const saveBehaviorViewTool = {
 	name: "save_behavior_view",
 	label: "Save behavioral view",
 	description:
 		"Save a PlantUML behavioral diagram (sequence, activity, state or timing) of the path you believe " +
-		"creates a vulnerability. The explorer, which can read the code, tests it and replies with what " +
-		"holds and what does not. Call it as often as you need.",
+		"creates a vulnerability. The explorer, which can read the code, tests it; the diagram and the test " +
+		"result are added to the list of diagrams you saved. Call it as often as you need.",
 	parameters: objectSchema({ name: { type: "string" }, content: { type: "string" } }, ["name", "content"]),
 	async execute(_id, params) {
 		const name = safeName(params.name);
@@ -309,12 +356,7 @@ const saveBehaviorViewTool = {
 		);
 		const overall = (result.text.match(/Overall:\s*(confirmed|refuted|partly confirmed)/i) ?? [])[1]?.toLowerCase() ?? null;
 		behaviorViews.push({ name, content: params.content, test: { overall, calls: result.calls, error: result.error, text: result.text } });
-		let body = result.error ? `The explorer could not finish testing this diagram: ${result.error}` : result.text;
-		// Fit the result into what is left of the next investigator call.
-		const lastInput = investigator.budget.calls.at(-1)?.input ?? tokensOf(investigatorPrompt);
-		const room = cfg.stepBudget - cfg.minOutput - lastInput - 4_000;
-		if (tokensOf(body) > room) body = `${body.slice(0, Math.max(0, Math.floor(body.length * (room / tokensOf(body)))))}\n[... test result truncated to fit the per-call limit]`;
-		return text(`saved behavioral/${name}. Explorer's test result:\n${body}`);
+		return text(`saved behavioral/${name}; tested (overall: ${overall ?? "unclear"}). See the list of saved diagrams.`);
 	},
 };
 // pi appends a <cwd> section to every system prompt. The investigator has no file tools and must not
@@ -328,7 +370,7 @@ investigator = await createChain({
 	systemPrompt: investigatorPrompt,
 	tools: [],
 	customTools: [saveBehaviorViewTool],
-	trimContext: true,
+	rewriteContext: rewriteInvestigatorContext,
 	promptCacheKey: cacheKey("investigator", investigatorPrompt),
 });
 log("investigator: start");
@@ -368,7 +410,7 @@ const summary = {
 	explorerError: explorerBuild.error,
 	views: [...views.values()].map((v) => ({ kind: v.kind, name: v.name, tokens: tokensOf(v.content) })),
 	investigatorTurns: investigatorRun.turns,
-	investigatorTrimmedToolResults: investigator.trimmed.count,
+	investigatorLedgerCompactedEntries: ledgerCompacted,
 	investigatorError,
 	behaviorViews: behaviorViews.map((b) => ({ name: b.name, overall: b.test.overall, explorerCalls: b.test.calls, error: b.test.error })),
 };

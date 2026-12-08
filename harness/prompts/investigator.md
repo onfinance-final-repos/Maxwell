@@ -10,14 +10,18 @@ rule out candidates that a bounds check, guard, size, ownership rule or lifetime
 Work in whatever order you find best. When you have a candidate chain, write it as a PlantUML
 behavioral diagram (sequence, activity, state or timing) that shows how the vulnerability is
 created, and save it with `save_behavior_view`. The explorer, which can read the code, tests the
-diagram against the code and replies with what holds and what does not. Revise and save again as
-often as you need; base your report on chains the explorer's tests support.
+diagram against the code and reports what holds and what does not.
+
+Your earlier reasoning is not kept between calls. After each save, the conversation holds only the
+task and a list of every diagram you saved in this run with the explorer's test result for each.
+Use that list as your record: revise from it, do not save a refuted diagram again unchanged, and
+save as often as you need. Base your report on chains the explorer's tests support.
 
 Rules:
-- Base every claim on the representation and on the explorer's test results. If a fact you need is
-  missing, say so instead of guessing.
-- Quote code only from `system_model.code_facts`, or from code the explorer quotes in a test
-  result, exactly as written, with its file path and line.
+- Base every claim on the representation and on the test results in your list. If a fact you need
+  is missing, say so instead of guessing.
+- Quote code only from `system_model.code_facts`, or from code the explorer quotes in a test result,
+  exactly as written, with its file path and line.
 - `diagrams` holds the structural PlantUML diagrams by type. Anything listed under `omitted` was
   left out to fit the representation's token limit.
 - You cannot write files. Your final message is the report: output ONLY the JSON the task asks
