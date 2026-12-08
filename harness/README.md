@@ -5,19 +5,31 @@ reasons over one **JSON/YAML representation of the system**, capped at 128K toke
 each request and the output can use the model's full context window.
 
 ```
-explorer      reasoning -> tool call -> tool result -> ... -> saved views
+explorer      reasoning -> tool call -> tool result -> ... -> saved views (model + structural UML)
               read-only tools (ls, find, grep, read) + save_view
+              later: tests each behavioral diagram the investigator saves, against the code
 
-investigator  one run on the task: reasoning -> tool calls (behavioral diagrams, as often as
-              needed) -> reasoning -> report. No harness-imposed steps; no repository access;
-              reasons over the JSON/YAML representation and the diagrams it fetches
+investigator  one run on the task: reasoning -> save_behavior_view (a behavioral diagram of the
+              path it believes creates a vulnerability; the explorer tests it) -> tool result
+              (the test result) -> ... as often as needed -> report.
+              No harness-imposed steps; no repository access
 ```
 
-Each investigator request carries only: our system prompt (with the JSON/YAML representation and
-the date), the small tool list (`get_behavior_view`), and the standard user prompt (the task). Within
-the run, later requests add the model's own reasoning, tool calls and tool results, which it needs to
-continue. There are no earlier chats, step prompts or skill snippets. The system prompt describes
-what a vulnerability chain is and the rules for the report; it does not prescribe steps.
+Each investigator request carries only: our system prompt (static instructions, then the JSON/YAML
+representation), the small tool list (`save_behavior_view`), and the standard user prompt (the
+task). Within the run, later requests add the model's own reasoning, tool calls and tool results,
+which it needs to continue. There is no date, no earlier chats, no step prompts and no skill
+snippets. The system prompt describes what a vulnerability chain is and the rules for the report;
+it does not prescribe steps.
+
+**Behavioral diagrams come from the investigator.** When it has a candidate chain, it writes a
+PlantUML sequence, activity, state or timing diagram of how the vulnerability is created and calls
+`save_behavior_view`. The harness saves the diagram (`behavioral--NN-<name>.puml` in the state
+directory) and sends it to the explorer session, which still has its context and its read-only
+tools, as a test request (`prompts/verify.md`). The explorer checks each step against the code and
+replies HOLDS / DOES NOT HOLD / CANNOT TELL with file and line, ending with `Overall: confirmed`,
+`refuted` or `partly confirmed`. That reply is the tool result. The investigator can revise and
+save again as often as it needs. The explorer cannot save views while testing.
 
 ## Limits
 
@@ -46,8 +58,8 @@ omitted: []              # what was left out to fit the limit
 - If the model alone does not fit, a prefix of it is kept under `system_model_truncated` and every
   diagram is left out. If the model is not a valid YAML mapping, it is kept as text under
   `system_model_text`. `omitted` records what was left out in every case.
-- Behavioral diagrams are not part of the representation: the investigator fetches them with its
-  tool, as often as it needs, each limited by what is left of the next call.
+- Behavioral diagrams are not part of the representation: the investigator writes them and the
+  explorer tests them (see above).
 - Saved as `representation.yaml` in the state directory and in the trajectory.
 
 **Every model call: input plus output within the model's context window.** Reasoning counts as
@@ -65,10 +77,35 @@ output. The window comes from pi's model metadata, for example 272K for `gpt-6-s
   trajectory with the error and no report.
 - The explorer blanks its oldest tool results when a request would not fit. Saved views are kept,
   and files can be read again.
-- Each fetched behavioral view is truncated to what is left of the next call's limit, and the
+- Each test result is truncated to what is left of the next investigator call's limit, and the
   investigator, like the explorer, blanks its oldest tool results when a request would not fit.
-- `--investigator-max-turns` (default 30) is a safety stop on runaway runs; it does not shape the
-  investigation. A run stopped this way exits with code 1 and no report.
+- Safety stops on runaway runs, which do not shape the work: `--investigator-max-turns` (default
+  30; a run stopped this way exits with code 1 and no report), `--explorer-max-turns` (default 30,
+  building views) and `--verify-max-turns` (default 12, per test; the investigator is told when a
+  test did not finish).
+
+## Prefix caching
+
+OpenAI serves the part of a request that exactly matches the start of an earlier request from its
+prompt cache, at a lower price. Everything after the first difference is processed again. The
+harness keeps the longest possible prefix identical:
+
+- **Order of each investigator request:** tool list, then the system prompt (static instructions,
+  identical for every run; then the representation, identical for every call on this system), then
+  the task, then the run's own turns. pi appends a `<cwd>` section to every system prompt; the
+  investigator gets a fixed empty directory (`maxwell-investigator` next to the state directory), so
+  that section never names the repository.
+- **Nothing time-dependent before the representation:** no date, no token counts. The only list that
+  varies, `omitted`, is the last key of the YAML.
+- **Same content, same text:** the explorer's model is parsed and re-emitted as canonical YAML: the
+  top-level keys `components`, `entry_points`, `data_structures`, `functions`, `code_facts` first,
+  every other key sorted, one quoting style. The rewrite is checked to keep every value exactly (if
+  not, the explorer's text is used). Diagrams are in a fixed order.
+- **One cache route per chain:** each chain sends a stable `prompt_cache_key`: a hash of the
+  investigator's system prompt, or of the explorer's prompt and the task. Both are in the trajectory
+  summary.
+- **The explorer's prefix** (its prompt, the task and its own history) is also kept when it tests
+  diagrams: the test requests are added to the same session, and its tool list does not change.
 
 ## How the limits are computed
 
@@ -113,9 +150,10 @@ max_output = min(128,000, 272,000 − 137,800 − 1,000) = 128,000
 I + O ≤ 137,800 + 128,000 = 265,800 ≤ 272,000
 ```
 
-**Other rules.** At startup, `B_R ≤ W − m − 8,000` or the run is refused. The explorer keeps its
-history within `W − m − t(system prompt) − 6,000` by blanking the oldest tool results. The fetched
-behavioral view is cut to `W − m − I_last − 4,000`, where `I_last` is the previous call's input.
+**Other rules.** At startup, `B_R ≤ W − m − 8,000` or the run is refused. Both chains keep their
+history within `W − m − t(system prompt) − 6,000` by blanking the oldest tool results. A test result
+returned to the investigator is cut to `W − m − I_last − 4,000`, where `I_last` is the previous
+investigator call's input.
 
 ## Views
 
@@ -123,9 +161,10 @@ behavioral view is cut to `W − m − I_last − 4,000`, where `I_last` is the 
 |---|---|---|
 | `model` | `system-model` YAML: components, entry points, data structures, functions, and `code_facts` (verbatim source lines with file and line) | as `system_model` in the representation |
 | `structural` | PlantUML class, object, component, composite, deployment, package, profile | under `diagrams` in the representation, within `--representation-budget` |
-| `behavioral` | PlantUML sequence, activity, state, timing per relevant code path | by name, through `get_behavior_view`, as often as needed |
+| behavioral (investigator) | PlantUML sequence, activity, state, timing of a candidate chain, written by the investigator | sent with `save_behavior_view`; the explorer's test result comes back |
 
-The investigator's prompt is `prompts/investigator.md`; the explorer's is `prompts/explorer.md`.
+The explorer cannot save behavioral views (its `save_view` accepts `model` and `structural` only).
+Prompts: `prompts/explorer.md`, `prompts/investigator.md`, and `prompts/verify.md` for test requests.
 
 ## Run
 
@@ -136,9 +175,10 @@ PI_SDK=../packages/coding-agent/dist/bundle/index.js node maxwell.mjs \
 ```
 
 Options: `--representation-budget`, `--context-window`, `--step-budget`, `--min-output`,
-`--explorer-max-turns` and `--investigator-max-turns` (default 30 each), `--date` (default today, UTC; goes into both prompts),
-`--state-dir` (default `/tmp/maxwell-state`). The trajectory holds every assistant message with its
-budget record, the saved views, and a summary (max call total, violations, blocked calls, cost).
+`--explorer-max-turns`, `--verify-max-turns`, `--investigator-max-turns`, `--state-dir` (default
+`/tmp/maxwell-state`). The trajectory holds every assistant message with its budget record, the
+representation, the explorer's views, each behavioral diagram with its test result, and a summary
+(max call total, violations, blocked calls, cost, cache keys, each diagram's verdict).
 
 ## Test (offline)
 
@@ -146,17 +186,23 @@ Both scripts run against `test/mock-openai.mjs`, a mock of the streaming Respons
 every request.
 
 - `test/run-pico-test.sh <pico-dir>`: both chains on pico (CVE-2024-22087). Checks every request
-  (per-call limit and output cap, Daybreak access program, the date, the tools each step declares),
-  that the representation is one valid YAML document within 128K with `system_model`, `diagrams`
-  and `omitted`, that the first investigator request holds only the system prompt, the tool and the
-  task (no earlier chats or tool calls), two behavioral fetches in one run, and the report. A second run with a tiny
-  `--representation-budget` checks that diagrams are left out and the model truncated, and that the
-  document is still valid YAML.
+  (per-call limit and output cap, Daybreak access program, no date, the tools each chain declares);
+  that the explorer cannot save behavioral views; that the representation is one valid YAML document
+  within 128K with `system_model`, `diagrams` and `omitted`; that the first investigator request holds
+  only the system prompt, the tool and the task; that the investigator saves two diagrams in one run,
+  each is sent to the explorer as a test request and its result (refuted, then confirmed) comes back
+  as the tool result; prefix caching (each chain's system prompt identical on every call, static
+  instructions before the representation, one stable `prompt_cache_key` per chain); and the report.
+  A second run with a tiny `--representation-budget` checks that diagrams are left out and the model
+  truncated, and that the document is still valid YAML.
 - `test/run-edge-tests.sh <pico-dir>`: explorer trimming under a 20K per-call limit; a task larger
   than the limit blocked with zero requests sent (exit 3); an investigator call blocked when its own
-  reasoning across many fetches outgrows the limit (exit 3, trajectory kept, no report); a run
-  stopped by `--investigator-max-turns` (exit 1, no report); invalid limits refused at startup; and
-  the `representation.mjs` unit tests (`test/representation.test.mjs`).
+  reasoning outgrows the limit (exit 3, trajectory kept, no report); a run stopped by
+  `--investigator-max-turns` (exit 1, no report); an explorer test that runs out of turns (the
+  investigator is told, the run continues); the explorer trying to save a view while testing
+  (refused); invalid limits refused at startup; and the `representation.mjs` unit tests
+  (`test/representation.test.mjs`, including canonical YAML: equivalent models give a byte-identical
+  document and every value survives exactly).
 
 Fetch pico with:
 

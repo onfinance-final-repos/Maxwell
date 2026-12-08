@@ -7,6 +7,7 @@
 // Reported usage: input_tokens = ceil(request bytes / 4), output_tokens = min(script value, max_output_tokens),
 // mirroring that the real API never returns more output than max_output_tokens allows.
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 
@@ -39,8 +40,19 @@ http
 					item_types: (payload.input ?? []).map((it) => it.type === "additional_tools" ? `additional_tools[${(it.tools ?? []).map((t) => t.name).join(",")}]` : (it.type ?? it.role) + (it.type === "message" || !it.type ? `:${it.role}` : "")),
 					input_items: (payload.input ?? []).length,
 					input_bytes: inputBytes,
-					tool_outputs: (payload.input ?? []).filter((it) => it.type === "function_call_output").map((it) => (typeof it.output === "string" ? it.output : JSON.stringify(it.output)).slice(0, 60)),
-					user_texts: (payload.input ?? []).filter((it) => it.role === "user").map((it) => (typeof it.content === "string" ? it.content : (it.content ?? []).map((c) => c.text ?? "").join("")).slice(0, 80)),
+					prompt_cache_key: payload.prompt_cache_key ?? null,
+					// Fingerprint of the system prompt (the developer message), to check it is identical across calls.
+					system_hash: (() => {
+						const dev = (payload.input ?? []).find((it) => it.role === "developer" && it.type !== "additional_tools");
+						const t = dev ? (typeof dev.content === "string" ? dev.content : JSON.stringify(dev.content ?? "")) : "";
+						return createHash("sha256").update(t).digest("hex").slice(0, 12);
+					})(),
+					system_text: (() => {
+						const dev = (payload.input ?? []).find((it) => it.role === "developer" && it.type !== "additional_tools");
+						return dev ? (typeof dev.content === "string" ? dev.content : (dev.content ?? []).map((c) => c.text ?? "").join("")) : "";
+					})(),
+					tool_outputs: (payload.input ?? []).filter((it) => it.type === "function_call_output").map((it) => (typeof it.output === "string" ? it.output : JSON.stringify(it.output)).slice(0, 400)),
+					user_texts: (payload.input ?? []).filter((it) => it.role === "user").map((it) => (typeof it.content === "string" ? it.content : (it.content ?? []).map((c) => c.text ?? "").join("")).slice(0, 300)),
 					date_in_prompt: (JSON.stringify(payload.input ?? []).match(/Current date: (\d{4}-\d{2}-\d{2})/) ?? [])[1] ?? null,
 					instructions_head: String(payload.instructions ?? payload.input?.[0]?.content ?? "").slice(0, 60),
 					scripted: item ? (item.call ? `call:${item.call.name}` : "text") : "EXHAUSTED",

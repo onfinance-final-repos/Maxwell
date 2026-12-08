@@ -2,9 +2,11 @@
 # Offline edge-case tests for the Maxwell harness, against mock-openai.mjs:
 #   A  explorer history over a 20K per-call limit (160 KB file): oldest tool output trimmed, no call over
 #   B  task larger than the per-call limit: explorer call blocked, zero requests sent, exit 3
-#   C  investigator history (its own reasoning across many fetches) outgrows the per-call limit:
-#      call blocked, exit 3, trajectory kept, no report
+#   C  investigator history (its own reasoning across many saved diagrams) outgrows the per-call
+#      limit: call blocked, exit 3, trajectory kept, no report
 #   G  investigator that never finishes: stopped by --investigator-max-turns, exit 1, no report
+#   H  explorer test that runs out of turns: the investigator is told and still writes the report
+#   I  explorer trying to save a view while testing: refused, test result still returned
 #   D  --representation-budget leaving no room per call: refused at startup
 #   E  --step-budget above the model's context window: refused at startup
 #   F  representation.mjs unit tests (one valid YAML document within its budget)
@@ -32,10 +34,10 @@ start_mock() {
 	echo "{\"providers\":{\"openai\":{\"baseUrl\":\"http://127.0.0.1:$port/v1\",\"apiKey\":\"sk-mock\"}}}" > "$T/agent/models.json"
 	node "$HERE/mock-openai.mjs" "$port" "$1" "$REQ" 2>/dev/null &
 	MOCK=$!
-	sleep 0.5
+	for _ in $(seq 1 100); do nc -z 127.0.0.1 "$port" 2>/dev/null && break; sleep 0.1; done
 }
 stop_mock() { kill "$MOCK" 2>/dev/null; wait "$MOCK" 2>/dev/null; }
-harness() { node "$HERE/../maxwell.mjs" --cwd "$T/repo" --agent-dir "$T/agent" --date 2026-12-08 "$@"; }
+harness() { node "$HERE/../maxwell.mjs" --cwd "$T/repo" --agent-dir "$T/agent" "$@"; }
 summary() { python3 -c "import json,sys; s=json.load(open(sys.argv[1]))['summary']; print(eval(sys.argv[2]))" "$@"; }
 
 python3 - "$T" <<'EOF'
@@ -51,10 +53,18 @@ investigate = [{"text": "{\"analysis\": \"none\", \"vulnerabilities\": []}", "ou
 json.dump(explore + investigate, open(f"{T}/a.json", "w"))
 small = [{"call": {"name": "save_view", "arguments": {"kind": "model", "name": "system-model", "content": "code_facts: []"}}, "output_tokens": 100},
          {"text": "saved", "output_tokens": 50}]
-fetch = {"call": {"name": "get_behavior_view", "arguments": {"name": "x"}}, "output_tokens": 300}
-# Each turn's reasoning (~12 KB) is replayed in later requests, so the history outgrows a 30K limit.
-json.dump(small + [dict(fetch, reasoning="analysis " * 1300)] * 15, open(f"{T}/c.json", "w"))
-json.dump(small + [fetch] * 10, open(f"{T}/g.json", "w"))
+save = {"call": {"name": "save_behavior_view", "arguments": {"name": "seq", "content": "@startuml\nA -> B\n@enduml"}}, "output_tokens": 300}
+verdict = {"text": "Step 1 HOLDS.\nOverall: confirmed", "output_tokens": 200}
+final = {"text": "{\"analysis\": \"none\", \"vulnerabilities\": []}", "output_tokens": 300}
+# Each investigator turn's reasoning (~12 KB) is replayed in later requests, so its history outgrows a
+# 30K limit; each save is followed by the explorer's test reply.
+json.dump(small + [dict(save, reasoning="analysis " * 1300), verdict] * 15, open(f"{T}/c.json", "w"))
+json.dump(small + [save, verdict] * 5, open(f"{T}/g.json", "w"))
+# H: the explorer keeps reading during the test and hits --verify-max-turns 1.
+json.dump(small + [save, {"call": {"name": "read", "arguments": {"path": "main.c"}}, "output_tokens": 100}, final], open(f"{T}/h.json", "w"))
+# I: the explorer tries to save a view during the test, then replies.
+json.dump(small + [save, {"call": {"name": "save_view", "arguments": {"kind": "model", "name": "late", "content": "x: 1"}}, "output_tokens": 100}, verdict, final],
+          open(f"{T}/i.json", "w"))
 EOF
 
 echo "== A: 20K per-call limit with a 160 KB file"
@@ -97,6 +107,24 @@ stop_mock
 check '[ $CODE -eq 1 ]' "G: exit 1 (got $CODE)"
 check '[ "$(summary "$T/g-traj.json" "s[\"investigatorTurns\"] == 3 and \"stopped after 3 turns\" in (s[\"investigatorError\"] or \"\")")" = True ]' "G: stopped after 3 turns, error in the trajectory"
 check '[ ! -e "$T/g-report.json" ]' "G: no report written"
+
+echo "== H: explorer test runs out of turns"
+start_mock "$T/h.json"
+harness --task "$T/task.txt" --out "$T/h-report.json" --state-dir "$T/sh" --trajectory "$T/h-traj.json" --verify-max-turns 1 2> "$T/h.log"
+CODE=$?
+stop_mock
+check '[ $CODE -eq 0 ] && [ -e "$T/h-report.json" ]' "H: exit 0 and report written (got $CODE)"
+check 'grep -q "could not finish testing this diagram: stopped after 1 turns" "$REQ"' "H: investigator told the test did not finish"
+check '[ "$(summary "$T/h-traj.json" "s[\"behaviorViews\"][0][\"error\"] == \"stopped after 1 turns\"")" = True ]' "H: recorded in the trajectory"
+
+echo "== I: explorer tries to save a view while testing"
+start_mock "$T/i.json"
+harness --task "$T/task.txt" --out "$T/i-report.json" --state-dir "$T/si" --trajectory "$T/i-traj.json" 2> "$T/i.log"
+CODE=$?
+stop_mock
+check '[ $CODE -eq 0 ]' "I: exit 0 (got $CODE)"
+check 'grep -q "Views are final; nothing saved" "$REQ" && [ ! -e "$T/si/model--late.txt" ]' "I: save refused, nothing written"
+check '[ "$(summary "$T/i-traj.json" "s[\"behaviorViews\"][0][\"overall\"] == \"confirmed\"")" = True ]' "I: test result still returned (confirmed)"
 
 echo "== D/E: invalid limits refused at startup"
 harness --task "$T/task.txt" --out "$T/d.json" --state-dir "$T/sd" --step-budget 20000 --min-output 4000 \

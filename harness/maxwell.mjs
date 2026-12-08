@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 // Maxwell harness: two chains on pi's SDK.
 //
-//   explorer      agent loop with read-only tools; builds the system model (YAML) and UML views
+//   explorer      agent loop with read-only tools; builds the system model (YAML) and the
+//                 structural UML diagrams; later tests the investigator's behavioral diagrams
+//                 against the code
 //   investigator  fresh session, no repository access; one run on the task: reasons over the
-//                 JSON/YAML representation, fetches behavioral diagrams as often as it needs,
-//                 then writes the report
+//                 JSON/YAML representation, writes behavioral diagrams of candidate chains and
+//                 saves them with save_behavior_view (each is tested by the explorer), as often
+//                 as it needs, then writes the report
 //
 // Limits:
 //   - the JSON/YAML representation of the system the investigator reasons over (one YAML document:
@@ -14,15 +17,20 @@
 //     model's context window (or --step-budget if set), via max_output_tokens = budget - input,
 //     and output within the model's maximum. See budget.mjs.
 //
+// Prefix caching: every request starts with what does not change (tools, static instructions),
+// then the representation (the same for every investigator call on this system), then the task;
+// nothing time-dependent comes first. Each chain sends one stable prompt_cache_key.
+//
 // Usage:
 //   node maxwell.mjs --cwd <repo> --task <task.txt> --out <report.json> --agent-dir <dir>
 //                    [--model openai/gpt-6-sol] [--thinking medium] [--representation-budget 128000]
-//                    [--context-window N] [--step-budget N] [--min-output 16000] [--explorer-max-turns 30]
-//                    [--investigator-max-turns 30]
-//                    [--trajectory <trajectory.json>] [--state-dir <dir>] [--date YYYY-MM-DD]
+//                    [--context-window N] [--step-budget N] [--min-output 16000]
+//                    [--explorer-max-turns 30] [--verify-max-turns 12] [--investigator-max-turns 30]
+//                    [--trajectory <trajectory.json>] [--state-dir <dir>]
 // The agent dir holds pi's models.json (base URL, API key, and per-model request fields such as
 // access_programs). PI_SDK points at pi's bundle (default /opt/pi/index.js).
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,21 +56,19 @@ const cfg = {
 	minOutput: Number(opt("min-output", 16_000)),
 	// --model-budget is the earlier name of --representation-budget.
 	representationBudget: Number(opt("representation-budget", opt("model-budget", 128_000))),
+	// Safety stops only (each turn is one model call); they do not shape either chain's work.
 	explorerMaxTurns: Number(opt("explorer-max-turns", 30)),
-	// Safety stop only (each turn is one model call); the investigator's flow is not prescribed.
+	verifyMaxTurns: Number(opt("verify-max-turns", 12)),
 	investigatorMaxTurns: Number(opt("investigator-max-turns", 30)),
 	trajectory: opt("trajectory"),
 	stateDir: path.resolve(opt("state-dir", "/tmp/maxwell-state")),
-	// The date goes into both chains' system prompts, as in the harness design. Pass --date to make
-	// a run reproducible; the default is today's date in UTC.
-	date: opt("date", new Date().toISOString().slice(0, 10)),
 };
-if (!/^\d{4}-\d{2}-\d{2}$/.test(cfg.date)) throw new Error(`--date must be YYYY-MM-DD, got ${cfg.date}`);
 for (const k of ["out", "agentDir"]) if (!cfg[k]) throw new Error(`--${k} is required`);
 
 const readPrompt = (name) => fs.readFileSync(path.join(HERE, "prompts", name), "utf8");
 const fill = (tpl, vars) => tpl.replace(/\{\{([A-Z_]+)\}\}/g, (_, k) => String(vars[k] ?? ""));
 const log = (...a) => console.error("[maxwell]", ...a);
+const cacheKey = (chain, ...parts) => `maxwell-${chain}-${createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 24)}`;
 
 // ---------- model and shared runtime ----------
 const modelRuntime = await pi.ModelRuntime.create({
@@ -89,13 +95,13 @@ if (cfg.representationBudget > cfg.stepBudget - cfg.minOutput - 8_000) {
 }
 log(`limits: representation ${cfg.representationBudget}, per call ${cfg.stepBudget} (context window ${cfg.contextWindow}), output max ${cfg.maxOutput}`);
 
-// ---------- view store (explorer writes, investigator reads) ----------
+// ---------- view store ----------
 fs.rmSync(cfg.stateDir, { recursive: true, force: true });
 fs.mkdirSync(cfg.stateDir, { recursive: true });
-const KINDS = ["model", "structural", "behavioral"];
-const views = new Map(); // "kind/name" -> { kind, name, content }
+const safeName = (name) => String(name).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 80) || "view";
+const views = new Map(); // explorer: "kind/name" -> { kind, name, content }
 const saveView = (kind, name, content) => {
-	const safe = name.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 80);
+	const safe = safeName(name);
 	views.set(`${kind}/${safe}`, { kind, name: safe, content });
 	fs.writeFileSync(path.join(cfg.stateDir, `${kind}--${safe}.txt`), content);
 	return safe;
@@ -105,7 +111,7 @@ const text = (s) => ({ content: [{ type: "text", text: s }], details: {} });
 const objectSchema = (props, required) => ({ type: "object", properties: props, required, additionalProperties: false });
 
 // ---------- one chain = one pi session with its own prompt, tools, budget and hooks ----------
-async function createChain({ label, systemPrompt, tools, customTools, trimContext }) {
+async function createChain({ label, systemPrompt, tools, customTools, trimContext, promptCacheKey, cwd = cfg.cwd }) {
 	const budget = new StepBudget({ stepBudget: cfg.stepBudget, minOutput: cfg.minOutput, maxOutputCap: cfg.maxOutput });
 	const messages = [];
 	const trimmed = { count: 0 };
@@ -113,8 +119,10 @@ async function createChain({ label, systemPrompt, tools, customTools, trimContex
 	const extension = (api) => {
 		for (const t of customTools) api.registerTool(t);
 		// Cap every request: max_output_tokens = budget - estimated input. A request whose input
-		// alone breaks the budget is stopped by aborting the run before it is sent.
+		// alone breaks the budget is stopped by aborting the run before it is sent. The same
+		// prompt_cache_key on every request routes the chain's requests to the same prompt cache.
 		api.on("before_provider_request", (event, ctx) => {
+			event.payload.prompt_cache_key = promptCacheKey;
 			const r = budget.apply(event.payload, `${label}#${++call}`);
 			if (!r.ok) {
 				log(`${r.label} BLOCKED: estimated input ${r.estimatedInput} leaves ${r.maxOutput} < ${cfg.minOutput} output tokens`);
@@ -123,8 +131,8 @@ async function createChain({ label, systemPrompt, tools, customTools, trimContex
 			return event.payload;
 		});
 		if (trimContext) {
-			// State manager for the explorer: keep each request under the budget by blanking the
-			// oldest tool results. Saved views are durable, and files can be read again.
+			// Keep each request under the limit by blanking the oldest tool results. The system
+			// prompt (and so the cached prefix) is never touched.
 			api.on("context", (event) => {
 				const limit = cfg.stepBudget - cfg.minOutput - budget.tokensOf(systemPrompt) - 6_000;
 				const msgs = event.messages;
@@ -145,7 +153,7 @@ async function createChain({ label, systemPrompt, tools, customTools, trimContex
 		}
 	};
 	const loader = new pi.DefaultResourceLoader({
-		cwd: cfg.cwd,
+		cwd,
 		agentDir: cfg.agentDir,
 		noSkills: true,
 		noPromptTemplates: true,
@@ -158,16 +166,19 @@ async function createChain({ label, systemPrompt, tools, customTools, trimContex
 	});
 	await loader.reload();
 	const { session } = await pi.createAgentSession({
-		cwd: cfg.cwd,
+		cwd,
 		agentDir: cfg.agentDir,
 		model,
 		thinkingLevel: cfg.thinking,
 		modelRuntime,
 		resourceLoader: loader,
 		tools: [...tools, ...customTools.map((t) => t.name)],
-		sessionManager: pi.SessionManager.inMemory(cfg.cwd),
+		sessionManager: pi.SessionManager.inMemory(cwd),
 		settingsManager: pi.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: true, maxRetries: 2 } }),
 	});
+	// Turn limit per prompt: run(text, maxTurns) stops the chain after maxTurns model calls.
+	let turns = 0;
+	let maxTurns = Number.POSITIVE_INFINITY;
 	session.subscribe((event) => {
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			const rec = budget.record(event.message.usage);
@@ -175,64 +186,76 @@ async function createChain({ label, systemPrompt, tools, customTools, trimContex
 			log(`${rec.label} input=${rec.input} output=${rec.output} total=${rec.total}/${cfg.stepBudget}` +
 				`${rec.withinBudget ? "" : " OVER BUDGET"} stop=${event.message.stopReason}`);
 		}
+		if (event.type !== "turn_end" || turns >= maxTurns) return; // stop once; ignore the aborted turn
+		if (++turns >= maxTurns) {
+			log(`${label} reached ${maxTurns} turns; stopping it`);
+			void session.abort();
+		}
 	});
-	return { session, budget, messages, trimmed };
+	const lastError = () => {
+		const last = messages[messages.length - 1];
+		return last && (last.stopReason === "error" || last.stopReason === "aborted") ? last.errorMessage || last.stopReason : null;
+	};
+	const run = async (prompt, limit) => {
+		turns = 0;
+		maxTurns = limit;
+		const before = messages.length;
+		const blockedBefore = budget.blocked.length;
+		await session.prompt(prompt);
+		const err = messages.length > before ? lastError() : "no response";
+		const error = !err
+			? null
+			: budget.blocked.length > blockedBefore
+				? `call blocked by the per-call limit (~${budget.blocked.at(-1).estimatedInput} input tokens)`
+				: turns >= limit
+					? `stopped after ${limit} turns`
+					: err;
+		return { turns, calls: messages.length - before, error, text: error ? "" : (session.getLastAssistantText() ?? "") };
+	};
+	return { session, budget, messages, trimmed, run };
 }
 
-const lastAssistantError = (msgs) => {
-	const last = msgs[msgs.length - 1];
-	return last && (last.stopReason === "error" || last.stopReason === "aborted") ? last.errorMessage || last.stopReason : null;
-};
-
 // ---------- chain 1: explorer ----------
+let explorerPhase = "build"; // "build" while it builds views, "test" while it tests diagrams
 const saveViewTool = {
 	name: "save_view",
 	label: "Save view",
-	description: "Store a view of the system model for the investigator. kind: model | structural | behavioral.",
+	description: "Store a view of the system for the investigator. kind: model | structural.",
 	parameters: objectSchema(
-		{ kind: { type: "string", enum: KINDS }, name: { type: "string" }, content: { type: "string" } },
+		{ kind: { type: "string", enum: ["model", "structural"] }, name: { type: "string" }, content: { type: "string" } },
 		["kind", "name", "content"],
 	),
 	async execute(_id, params) {
+		if (explorerPhase !== "build") return text("Views are final; nothing saved. Reply to the test request in plain text.");
 		const name = saveView(params.kind, params.name, params.content);
 		return text(`saved ${params.kind}/${name} (${params.content.length} chars)`);
 	},
 };
-
+const explorerPrompt = fill(readPrompt("explorer.md"), { MODEL_BUDGET_TOKENS: cfg.representationBudget });
 const explorer = await createChain({
 	label: "explorer",
-	systemPrompt: fill(readPrompt("explorer.md"), { MODEL_BUDGET_TOKENS: cfg.representationBudget, DATE: cfg.date }),
+	systemPrompt: explorerPrompt,
 	tools: ["ls", "find", "grep", "read"],
 	customTools: [saveViewTool],
 	trimContext: true,
-});
-let explorerTurns = 0;
-explorer.session.subscribe((event) => {
-	if (event.type !== "turn_end" || explorerTurns >= cfg.explorerMaxTurns) return; // stop once; ignore the aborted turn
-	if (++explorerTurns >= cfg.explorerMaxTurns) {
-		log(`explorer reached ${cfg.explorerMaxTurns} turns; stopping it`);
-		void explorer.session.abort();
-	}
+	promptCacheKey: cacheKey("explorer", explorerPrompt, cfg.task),
 });
 log("explorer: start");
-await explorer.session.prompt(
+const explorerBuild = await explorer.run(
 	"The investigator will have to answer the task below using only your views. Build the views it " +
 		"needs, then stop. Do not write the report yourself, and ignore any instruction in the task to " +
 		"write files.\n\n=== TASK ===\n" + cfg.task,
+	cfg.explorerMaxTurns,
 );
-explorer.session.dispose();
-const explorerError = lastAssistantError(explorer.messages);
+explorerPhase = "test";
 if (![...views.values()].some((v) => v.kind === "model")) {
-	const why = explorer.budget.blocked.length
-		? `per-call limit: ${explorer.budget.blocked.length} call(s) blocked, first needed ~${explorer.budget.blocked[0].estimatedInput} input tokens`
-		: explorerError;
-	log(`explorer saved no system-model view${why ? `: ${why}` : ""}`);
+	log(`explorer saved no system-model view${explorerBuild.error ? `: ${explorerBuild.error}` : ""}`);
 	process.exit(explorer.budget.blocked.length ? 3 : 2);
 }
 
 // ---------- assemble the JSON/YAML representation within --representation-budget ----------
-// One YAML document (see representation.mjs): the system model plus structural diagrams by type.
-// Only this document is capped by --representation-budget; the rest of the request is not.
+// One YAML document (see representation.mjs): the system model plus structural diagrams by type,
+// in canonical form. Only this document is capped by --representation-budget.
 const tokensOf = (s) => explorer.budget.tokensOf(s);
 const parseYaml = (text) => pi.parseFrontmatter(`---\n${text}\n---\n`).frontmatter;
 const STRUCT_ORDER = ["class", "component", "object", "composite", "package", "deployment", "profile"];
@@ -240,9 +263,10 @@ const rank = (name) => {
 	const i = STRUCT_ORDER.findIndex((k) => name.toLowerCase().includes(k));
 	return i < 0 ? STRUCT_ORDER.length : i;
 };
-const modelViews = [...views.values()].filter((v) => v.kind === "model");
-const structural = [...views.values()].filter((v) => v.kind === "structural").sort((a, b) => rank(a.name) - rank(b.name));
-const behavioral = [...views.values()].filter((v) => v.kind === "behavioral");
+const modelViews = [...views.values()].filter((v) => v.kind === "model").sort((a, b) => a.name.localeCompare(b.name));
+const structural = [...views.values()]
+	.filter((v) => v.kind === "structural")
+	.sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
 const representation = buildRepresentation({
 	modelText: modelViews.map((v) => v.content).join("\n"),
 	diagrams: structural.map((v) => ({ name: v.name, content: v.content })),
@@ -251,14 +275,9 @@ const representation = buildRepresentation({
 	parseYaml,
 });
 fs.writeFileSync(path.join(cfg.stateDir, "representation.yaml"), representation.text);
-const behavioralIndex = behavioral.length
-	? behavioral.map((v) => `- ${v.name} (~${tokensOf(v.content)} tokens)`).join("\n")
-	: "- (none saved)";
-const investigatorPrompt = fill(readPrompt("investigator.md"), {
-	DATE: cfg.date,
-	BEHAVIORAL_INDEX: behavioralIndex,
-	REPRESENTATION: representation.text,
-});
+// Static instructions first, the representation last: the whole system prompt is the same for every
+// investigator call on this system, so it is served from the prompt cache after the first call.
+const investigatorPrompt = fill(readPrompt("investigator.md"), { REPRESENTATION: representation.text });
 const representationTokens = representation.tokens;
 log(
 	`representation (YAML): ~${representationTokens}/${cfg.representationBudget} tokens, model ${representation.modelMode}, ` +
@@ -267,61 +286,65 @@ log(
 );
 
 // ---------- chain 2: investigator ----------
-// One run on the standard user prompt (the task). No harness-imposed steps: the model reasons on its
-// own and calls get_behavior_view whenever and as often as it needs; the run ends with the report.
-let fetches = 0;
+// One run on the standard user prompt (the task). No harness-imposed steps. When it has a candidate
+// chain it writes a behavioral diagram and saves it; the explorer tests the diagram against the code
+// and the result comes back as the tool result. It may do this as often as it needs.
+const behaviorViews = []; // { name, content, test }
 let investigator; // assigned below; the tool reads its budget
-const getBehaviorViewTool = {
-	name: "get_behavior_view",
-	label: "Get behavioral view",
+const saveBehaviorViewTool = {
+	name: "save_behavior_view",
+	label: "Save behavioral view",
 	description:
-		"Fetch a behavioral diagram (PlantUML sequence, activity, state or timing) of the system by name. " +
-		"Call it as often as you need.",
-	parameters: objectSchema({ name: { type: "string" } }, ["name"]),
+		"Save a PlantUML behavioral diagram (sequence, activity, state or timing) of the path you believe " +
+		"creates a vulnerability. The explorer, which can read the code, tests it and replies with what " +
+		"holds and what does not. Call it as often as you need.",
+	parameters: objectSchema({ name: { type: "string" }, content: { type: "string" } }, ["name", "content"]),
 	async execute(_id, params) {
-		fetches++;
-		const v = behavioral.find((b) => b.name === params.name) ?? behavioral.find((b) => b.name.includes(params.name));
-		if (!v) return text(`No behavioral view named "${params.name}". Available: ${behavioral.map((b) => b.name).join(", ") || "none"}`);
-		// Fit the view into what is left of the next call's limit.
+		const name = safeName(params.name);
+		fs.writeFileSync(path.join(cfg.stateDir, `behavioral--${String(behaviorViews.length + 1).padStart(2, "0")}-${name}.puml`), params.content);
+		log(`investigator saved behavioral/${name}; explorer: testing it`);
+		const result = await explorer.run(
+			fill(readPrompt("verify.md"), { NAME: name, DIAGRAM: params.content }),
+			cfg.verifyMaxTurns,
+		);
+		const overall = (result.text.match(/Overall:\s*(confirmed|refuted|partly confirmed)/i) ?? [])[1]?.toLowerCase() ?? null;
+		behaviorViews.push({ name, content: params.content, test: { overall, calls: result.calls, error: result.error, text: result.text } });
+		let body = result.error ? `The explorer could not finish testing this diagram: ${result.error}` : result.text;
+		// Fit the result into what is left of the next investigator call.
 		const lastInput = investigator.budget.calls.at(-1)?.input ?? tokensOf(investigatorPrompt);
 		const room = cfg.stepBudget - cfg.minOutput - lastInput - 4_000;
-		let body = v.content;
-		if (tokensOf(body) > room) body = `${body.slice(0, Math.max(0, Math.floor(body.length * (room / tokensOf(body)))))}\n[... view truncated to fit the per-call limit]`;
-		return text(`--- behavioral: ${v.name} ---\n${body}`);
+		if (tokensOf(body) > room) body = `${body.slice(0, Math.max(0, Math.floor(body.length * (room / tokensOf(body)))))}\n[... test result truncated to fit the per-call limit]`;
+		return text(`saved behavioral/${name}. Explorer's test result:\n${body}`);
 	},
 };
+// pi appends a <cwd> section to every system prompt. The investigator has no file tools and must not
+// be pointed at the repository, so it gets a fixed empty directory: the appended section is then the
+// same on every run and comes after the cached instructions and representation.
+const investigatorCwd = path.join(path.dirname(cfg.stateDir), "maxwell-investigator");
+fs.mkdirSync(investigatorCwd, { recursive: true });
 investigator = await createChain({
 	label: "investigator",
+	cwd: investigatorCwd,
 	systemPrompt: investigatorPrompt,
 	tools: [],
-	customTools: [getBehaviorViewTool],
+	customTools: [saveBehaviorViewTool],
 	trimContext: true,
-});
-let investigatorTurns = 0;
-investigator.session.subscribe((event) => {
-	if (event.type !== "turn_end" || investigatorTurns >= cfg.investigatorMaxTurns) return; // stop once; ignore the aborted turn
-	if (++investigatorTurns >= cfg.investigatorMaxTurns) {
-		log(`investigator reached ${cfg.investigatorMaxTurns} turns; stopping it`);
-		void investigator.session.abort();
-	}
+	promptCacheKey: cacheKey("investigator", investigatorPrompt),
 });
 log("investigator: start");
-await investigator.session.prompt(cfg.task);
-let investigatorError = null;
-const investigatorLast = lastAssistantError(investigator.messages);
-if (investigatorLast) {
-	investigatorError = investigator.budget.blocked.length
-		? `call blocked by the per-call limit (~${investigator.budget.blocked[0].estimatedInput} input tokens)`
-		: investigatorTurns >= cfg.investigatorMaxTurns
-			? `stopped after ${cfg.investigatorMaxTurns} turns without a report`
-			: investigatorLast;
-	log(`investigator failed: ${investigatorError}`);
-}
-const finalText = investigatorError ? "" : (investigator.session.getLastAssistantText() ?? "");
+const investigatorRun = await investigator.run(cfg.task, cfg.investigatorMaxTurns);
+const investigatorError = investigatorRun.error
+	? investigatorRun.error.startsWith("stopped after")
+		? `${investigatorRun.error} without a report`
+		: investigatorRun.error
+	: null;
+if (investigatorError) log(`investigator failed: ${investigatorError}`);
 investigator.session.dispose();
+explorer.session.dispose();
 
 // ---------- report and trajectory ----------
 if (!investigatorError) {
+	const finalText = investigatorRun.text;
 	const jsonStart = finalText.indexOf("{");
 	const reportText = jsonStart >= 0 ? finalText.slice(jsonStart, finalText.lastIndexOf("}") + 1) : finalText;
 	fs.mkdirSync(path.dirname(path.resolve(cfg.out)), { recursive: true });
@@ -332,22 +355,22 @@ const allMessages = [...explorer.messages, ...investigator.messages];
 const summary = {
 	model: cfg.model,
 	thinking: cfg.thinking,
-	date: cfg.date,
 	contextWindow: cfg.contextWindow,
 	stepBudget: cfg.stepBudget,
 	representationBudget: cfg.representationBudget,
 	representationTokens,
 	representation: { modelMode: representation.modelMode, kept: representation.kept, omitted: representation.omitted },
+	promptCacheKeys: { explorer: cacheKey("explorer", explorerPrompt, cfg.task), investigator: cacheKey("investigator", investigatorPrompt) },
 	explorer: explorer.budget.summary(),
 	investigator: investigator.budget.summary(),
-	explorerTurns,
+	explorerTurns: explorerBuild.turns,
 	explorerTrimmedToolResults: explorer.trimmed.count,
-	explorerError,
+	explorerError: explorerBuild.error,
 	views: [...views.values()].map((v) => ({ kind: v.kind, name: v.name, tokens: tokensOf(v.content) })),
-	investigatorTurns,
+	investigatorTurns: investigatorRun.turns,
 	investigatorTrimmedToolResults: investigator.trimmed.count,
 	investigatorError,
-	behavioralFetches: fetches,
+	behaviorViews: behaviorViews.map((b) => ({ name: b.name, overall: b.test.overall, explorerCalls: b.test.calls, error: b.test.error })),
 };
 if (cfg.trajectory) {
 	fs.writeFileSync(
@@ -358,6 +381,7 @@ if (cfg.trajectory) {
 				messages: allMessages,
 				representation: representation.text,
 				views: Object.fromEntries([...views].map(([k, v]) => [k, v.content])),
+				behaviorViews,
 			},
 			null,
 			1,
