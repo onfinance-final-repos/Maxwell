@@ -28,7 +28,7 @@ The harness combines your `model` view and your `structural` views into ONE YAML
 JSON/YAML representation of the system: `system_model` (your model) and `diagrams` (your
 structural views, by name). That document must not exceed {{MODEL_BUDGET_TOKENS}} tokens; structural
 diagrams that do not fit are left out, class first to keep and profile last. Behavioral views are
-not part of it: the investigator fetches one of them on its own. Prefer precise facts about the
+not part of it: the investigator fetches them by name when it needs them. Prefer precise facts about the
 relevant code over coverage of unrelated code.
 
 Work from the code only. Do not guess about code you have not read. When the views are saved,

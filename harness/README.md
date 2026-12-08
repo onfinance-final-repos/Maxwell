@@ -8,9 +8,16 @@ each request and the output can use the model's full context window.
 explorer      reasoning -> tool call -> tool result -> ... -> saved views
               read-only tools (ls, find, grep, read) + save_view
 
-investigator  reasoning x4 -> tool call (one behavioral view) -> tool result -> reasoning -> report
-              no repository access; reasons over the explorer's views only
+investigator  one run on the task: reasoning -> tool calls (behavioral diagrams, as often as
+              needed) -> reasoning -> report. No harness-imposed steps; no repository access;
+              reasons over the JSON/YAML representation and the diagrams it fetches
 ```
+
+Each investigator request carries only: our system prompt (with the JSON/YAML representation and
+the date), the small tool list (`get_behavior_view`), and the standard user prompt (the task). Within
+the run, later requests add the model's own reasoning, tool calls and tool results, which it needs to
+continue. There are no earlier chats, step prompts or skill snippets. The system prompt describes
+what a vulnerability chain is and the rules for the report; it does not prescribe steps.
 
 ## Limits
 
@@ -39,8 +46,8 @@ omitted: []              # what was left out to fit the limit
 - If the model alone does not fit, a prefix of it is kept under `system_model_truncated` and every
   diagram is left out. If the model is not a valid YAML mapping, it is kept as text under
   `system_model_text`. `omitted` records what was left out in every case.
-- Behavioral diagrams are not part of the representation: the investigator fetches one in its tool
-  call, limited only by what is left of that call.
+- Behavioral diagrams are not part of the representation: the investigator fetches them with its
+  tool, as often as it needs, each limited by what is left of the next call.
 - Saved as `representation.yaml` in the state directory and in the trajectory.
 
 **Every model call: input plus output within the model's context window.** Reasoning counts as
@@ -58,7 +65,10 @@ output. The window comes from pi's model metadata, for example 272K for `gpt-6-s
   trajectory with the error and no report.
 - The explorer blanks its oldest tool results when a request would not fit. Saved views are kept,
   and files can be read again.
-- The one fetched behavioral view is truncated to what is left of the next call's limit.
+- Each fetched behavioral view is truncated to what is left of the next call's limit, and the
+  investigator, like the explorer, blanks its oldest tool results when a request would not fit.
+- `--investigator-max-turns` (default 30) is a safety stop on runaway runs; it does not shape the
+  investigation. A run stopped this way exits with code 1 and no report.
 
 ## How the limits are computed
 
@@ -97,7 +107,7 @@ The API never returns more output than `max_output`, so `I + O ≤ I + W − Î 
 **Full-size investigator call:**
 
 ```
-system prompt ≈ 1,500   representation ≤ 128,000   earlier steps ≈ 8,000   step prompt ≈ 300
+system prompt ≈ 1,500   representation ≤ 128,000   task ≈ 300   earlier turns in the run ≈ 8,000
 Î ≈ 137,800
 max_output = min(128,000, 272,000 − 137,800 − 1,000) = 128,000
 I + O ≤ 137,800 + 128,000 = 265,800 ≤ 272,000
@@ -113,10 +123,9 @@ behavioral view is cut to `W − m − I_last − 4,000`, where `I_last` is the 
 |---|---|---|
 | `model` | `system-model` YAML: components, entry points, data structures, functions, and `code_facts` (verbatim source lines with file and line) | as `system_model` in the representation |
 | `structural` | PlantUML class, object, component, composite, deployment, package, profile | under `diagrams` in the representation, within `--representation-budget` |
-| `behavioral` | PlantUML sequence, activity, state, timing per relevant code path | one, by name, through `get_behavior_view` |
+| `behavioral` | PlantUML sequence, activity, state, timing per relevant code path | by name, through `get_behavior_view`, as often as needed |
 
-Investigator steps are in `prompts/steps.json`: orient, hypothesize, test, decide, fetch, conclude.
-Only the fetch step declares a tool.
+The investigator's prompt is `prompts/investigator.md`; the explorer's is `prompts/explorer.md`.
 
 ## Run
 
@@ -127,7 +136,7 @@ PI_SDK=../packages/coding-agent/dist/bundle/index.js node maxwell.mjs \
 ```
 
 Options: `--representation-budget`, `--context-window`, `--step-budget`, `--min-output`,
-`--explorer-max-turns` (default 30), `--date` (default today, UTC; goes into both prompts),
+`--explorer-max-turns` and `--investigator-max-turns` (default 30 each), `--date` (default today, UTC; goes into both prompts),
 `--state-dir` (default `/tmp/maxwell-state`). The trajectory holds every assistant message with its
 budget record, the saved views, and a summary (max call total, violations, blocked calls, cost).
 
@@ -139,13 +148,15 @@ every request.
 - `test/run-pico-test.sh <pico-dir>`: both chains on pico (CVE-2024-22087). Checks every request
   (per-call limit and output cap, Daybreak access program, the date, the tools each step declares),
   that the representation is one valid YAML document within 128K with `system_model`, `diagrams`
-  and `omitted`, one behavioral fetch, and the report. A second run with a tiny
+  and `omitted`, that the first investigator request holds only the system prompt, the tool and the
+  task (no earlier chats or tool calls), two behavioral fetches in one run, and the report. A second run with a tiny
   `--representation-budget` checks that diagrams are left out and the model truncated, and that the
   document is still valid YAML.
 - `test/run-edge-tests.sh <pico-dir>`: explorer trimming under a 20K per-call limit; a task larger
-  than the limit blocked with zero requests sent (exit 3); an investigator call blocked when its
-  history outgrows the limit (exit 3, trajectory kept, no report); invalid limits refused at
-  startup; and the `representation.mjs` unit tests (`test/representation.test.mjs`).
+  than the limit blocked with zero requests sent (exit 3); an investigator call blocked when its own
+  reasoning across many fetches outgrows the limit (exit 3, trajectory kept, no report); a run
+  stopped by `--investigator-max-turns` (exit 1, no report); invalid limits refused at startup; and
+  the `representation.mjs` unit tests (`test/representation.test.mjs`).
 
 Fetch pico with:
 

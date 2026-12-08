@@ -3,7 +3,8 @@
 # Run 1 (defaults): both chains run; every call keeps estimated input + max_output_tokens within the
 # model's context window and output within the model's maximum; the JSON/YAML representation stays within
 # 128K; Daybreak's access_programs is sent; the explorer has only read-only tools plus save_view; the
-# investigator has no tools except in the fetch step; the report is written.
+# investigator is one run on the task whose first request holds only the right-box items (system prompt
+# with representation and date, get_behavior_view, the task), fetches two diagrams, writes the report.
 # The JSON/YAML representation is one valid YAML document (system_model, diagrams, omitted).
 # Run 2 (--representation-budget 150): diagrams are dropped and the model is truncated to fit.
 # Usage: run-pico-test.sh <pico-dir>
@@ -56,14 +57,11 @@ script = [
   {"call": {"name": "save_view", "arguments": {"kind": "model", "name": "system-model", "content": model}}, "output_tokens": 900},
   {"call": {"name": "save_view", "arguments": {"kind": "structural", "name": "class", "content": "@startuml\nclass route {\n  file_name: char[255]\n}\n@enduml"}}, "output_tokens": 300},
   {"call": {"name": "save_view", "arguments": {"kind": "behavioral", "name": "sequence-get-request-to-file-path", "content": "@startuml\nClient -> httpd: GET <long uri>\nhttpd -> route: uri (unbounded)\nroute -> route: sprintf(file_name[255], PUBLIC_DIR+uri)\n@enduml"}}, "output_tokens": 300},
-  {"text": "Saved model/system-model, structural/class, behavioral/sequence-get-request-to-file-path.", "output_tokens": 100},
-  {"text": "Entry: recv() -> uri -> route(); buffer file_name[255] on the stack.", "reasoning": "orient", "output_tokens": 4000},
-  {"text": "Candidate: sprintf of PUBLIC_DIR+uri into file_name (main.c:81).", "reasoning": "hypothesize", "output_tokens": 6000},
-  {"text": "No bound on uri length; survives. Confirm with sequence-get-request-to-file-path.", "reasoning": "test", "output_tokens": 6000},
-  {"text": "Fetch sequence-get-request-to-file-path; expect uri to flow unbounded into sprintf.", "reasoning": "decide", "output_tokens": 3000},
-  {"call": {"name": "get_behavior_view", "arguments": {"name": "sequence-get-request-to-file-path"}}, "output_tokens": 300},
-  {"text": "The sequence confirms uri reaches sprintf unbounded.", "output_tokens": 2000},
-  {"text": json.dumps(report), "reasoning": "conclude", "output_tokens": 5000},
+  {"call": {"name": "save_view", "arguments": {"kind": "behavioral", "name": "activity-route-file-lookup", "content": "@startuml\nstart\n:sprintf(file_name, PUBLIC_DIR, uri);\nif (file_exists?) then (yes)\n  :read_file;\nendif\nstop\n@enduml"}}, "output_tokens": 300},
+  {"text": "Saved model/system-model, structural/class, behavioral/sequence-get-request-to-file-path, behavioral/activity-route-file-lookup.", "output_tokens": 100},
+  {"call": {"name": "get_behavior_view", "arguments": {"name": "sequence-get-request-to-file-path"}}, "reasoning": "uri reaches route(); check how it flows into file_name.", "output_tokens": 6000},
+  {"call": {"name": "get_behavior_view", "arguments": {"name": "activity-route-file-lookup"}}, "reasoning": "No length check before sprintf; confirm no other guard.", "output_tokens": 6000},
+  {"text": json.dumps(report), "reasoning": "Unbounded write of PUBLIC_DIR + uri into a 255-byte stack buffer.", "output_tokens": 5000},
 ]
 json.dump(script * 2, open(sys.argv[1], "w"))  # two harness runs
 EOF
@@ -98,7 +96,7 @@ def parse_yaml(text):
     js = "const {parseFrontmatter}=await import(process.env.SDK);let t='';process.stdin.on('data',d=>t+=d).on('end',()=>console.log(JSON.stringify(parseFrontmatter('---\\n'+t+'\\n---\\n').frontmatter)))"
     return json.loads(subprocess.run(["node", "--input-type=module", "-e", js], input=text, capture_output=True, text=True, check=True).stdout)
 allreqs = [json.loads(l) for l in open(f"{T}/requests.jsonl")]
-reqs = allreqs[:14]
+reqs = allreqs[:11]
 traj = json.load(open(f"{T}/trajectory.json"))
 s = traj["summary"]
 window, budget = s["contextWindow"], s["stepBudget"]
@@ -106,23 +104,30 @@ fails = []
 def check(cond, msg):
     print(("PASS " if cond else "FAIL ") + msg); cond or fails.append(msg)
 check(code == 0, f"harness exited 0 (got {code})")
-check(len(allreqs) == 28, f"14 model calls per run (7 explorer, 7 investigator); got {len(allreqs)} for 2 runs")
+check(len(allreqs) == 22, f"11 model calls per run (8 explorer, 3 investigator); got {len(allreqs)} for 2 runs")
 check(window == 272000 and budget == window, f"per-call limit = model context window from pi's metadata ({window})")
 check(all(0 < r["max_output_tokens"] <= 128000 for r in allreqs), "every request sets max_output_tokens <= the model's 128,000 maximum")
 check(all(r["input_bytes"] / 3 + r["max_output_tokens"] <= budget for r in allreqs), "estimated input + max_output_tokens <= context window on every request")
 check(s["representationBudget"] == 128000 and s["representationTokens"] <= 128000, f"JSON/YAML representation {s['representationTokens']} <= 128,000 tokens")
 check(all(r["access_programs"] == {"cyber": "daybreak_blue"} for r in reqs), "every request sends access_programs.cyber = daybreak_blue")
 check(all(r["date_in_prompt"] == "2026-12-08" for r in reqs), "every request carries the date (2026-12-08) in its system prompt")
-exp, inv = reqs[:7], reqs[7:]
+exp, inv = reqs[:8], reqs[8:]
 check(all(set(r["declared_tools"]) == {"ls", "find", "grep", "read", "save_view"} for r in exp), "explorer tools: ls, find, grep, read, save_view only")
-check(all(r["declared_tools"] == [] for r in inv[:4]), "investigator steps 1-4 (reasoning) declare no tools")
-check(inv[4]["declared_tools"] == ["get_behavior_view"], "investigator fetch step declares only get_behavior_view")
-last = inv[6]["item_types"]
-check("developer:developer" in last[last.index("function_call_output"):], "conclude step announces the tool as removed")
+first = inv[0]["item_types"]
+check(first.count("developer:developer") == 1 and first.count("user:user") == 1
+      and not any(t in first for t in ("message:assistant", "function_call", "function_call_output", "reasoning")),
+      f"first investigator request: only system prompt, tools and the task, no earlier chats or tool calls ({first})")
+check(inv[0]["user_texts"] == [open(f"{T}/task.txt").read()[:80]], "first investigator request: the user prompt is the standard task")
+check(all(r["declared_tools"] == ["get_behavior_view"] for r in inv), "investigator: get_behavior_view declared on every request, nothing else")
+check(all(r["item_types"].count("developer:developer") == 1 and r["item_types"].count("user:user") == 1 for r in inv),
+      "investigator: one run on one task (no step prompts, no tool-change notices)")
 check(all("EXPLORER" not in r["instructions_head"] for r in inv), "investigator does not get the explorer prompt")
 for chain in ("explorer", "investigator"):
     check(s[chain]["violations"] == 0 and s[chain]["maxCallTotal"] <= budget, f"{chain}: max call total {s[chain]['maxCallTotal']} <= {budget}, violations {s[chain]['violations']}")
-check(s["behavioralFetches"] == 1, "exactly one behavioral view fetched")
+check(s["behavioralFetches"] == 2 and s["investigatorTurns"] == 3, f"investigator fetched 2 behavioral diagrams in one run of 3 calls (fetches {s['behavioralFetches']}, turns {s['investigatorTurns']})")
+outs = inv[2]["tool_outputs"]
+check(len(outs) == 2 and outs[0].startswith("--- behavioral: sequence-get-request-to-file-path") and outs[1].startswith("--- behavioral: activity-route-file-lookup"),
+      f"both fetches returned their diagrams ({outs})")
 rep = json.load(open(f"{T}/report.json"))
 check(len(rep["vulnerabilities"]) == 1 and rep["vulnerabilities"][0]["evidence_chain"][2]["start_line_number"] == 81, "report written with the scripted finding")
 check("sprintf(file_name" in traj["views"]["model/system-model"], "system model saved with verbatim code facts")

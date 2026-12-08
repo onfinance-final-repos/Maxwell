@@ -2,7 +2,9 @@
 # Offline edge-case tests for the Maxwell harness, against mock-openai.mjs:
 #   A  explorer history over a 20K per-call limit (160 KB file): oldest tool output trimmed, no call over
 #   B  task larger than the per-call limit: explorer call blocked, zero requests sent, exit 3
-#   C  investigator history grows past the per-call limit: call blocked, exit 3, trajectory kept, no report
+#   C  investigator history (its own reasoning across many fetches) outgrows the per-call limit:
+#      call blocked, exit 3, trajectory kept, no report
+#   G  investigator that never finishes: stopped by --investigator-max-turns, exit 1, no report
 #   D  --representation-budget leaving no room per call: refused at startup
 #   E  --step-budget above the model's context window: refused at startup
 #   F  representation.mjs unit tests (one valid YAML document within its budget)
@@ -45,16 +47,14 @@ explore = [
     {"call": {"name": "save_view", "arguments": {"kind": "model", "name": "system-model", "content": "code_facts: []"}}, "output_tokens": 200},
     {"text": "saved", "output_tokens": 100},
 ]
-investigate = [{"text": "step", "output_tokens": 3000}] * 4 + [
-    {"call": {"name": "get_behavior_view", "arguments": {"name": "x"}}, "output_tokens": 100},
-    {"text": "ok", "output_tokens": 100},
-    {"text": "{\"analysis\": \"none\", \"vulnerabilities\": []}", "output_tokens": 500},
-]
+investigate = [{"text": "{\"analysis\": \"none\", \"vulnerabilities\": []}", "output_tokens": 500}]
 json.dump(explore + investigate, open(f"{T}/a.json", "w"))
 small = [{"call": {"name": "save_view", "arguments": {"kind": "model", "name": "system-model", "content": "code_facts: []"}}, "output_tokens": 100},
          {"text": "saved", "output_tokens": 50}]
-big_step = "analysis " * 4000  # ~36 KB per investigator answer, so its history outgrows a 30K limit
-json.dump(small + [{"text": big_step, "output_tokens": 500}] * 6, open(f"{T}/c.json", "w"))
+fetch = {"call": {"name": "get_behavior_view", "arguments": {"name": "x"}}, "output_tokens": 300}
+# Each turn's reasoning (~12 KB) is replayed in later requests, so the history outgrows a 30K limit.
+json.dump(small + [dict(fetch, reasoning="analysis " * 1300)] * 15, open(f"{T}/c.json", "w"))
+json.dump(small + [fetch] * 10, open(f"{T}/g.json", "w"))
 EOF
 
 echo "== A: 20K per-call limit with a 160 KB file"
@@ -87,6 +87,16 @@ check '[ $CODE -eq 3 ]' "C: exit 3 (got $CODE)"
 check 'grep -q "investigator#.* BLOCKED" "$T/c.log"' "C: blocked investigator call logged"
 check '[ "$(summary "$T/c-traj.json" "\"blocked by the per-call limit\" in (s[\"investigatorError\"] or \"\")")" = True ]' "C: trajectory written with the blocking error"
 check '[ ! -e "$T/c-report.json" ]' "C: no report written"
+
+echo "== G: investigator that never writes a report"
+start_mock "$T/g.json"
+harness --task "$T/task.txt" --out "$T/g-report.json" --state-dir "$T/sg" --trajectory "$T/g-traj.json" \
+	--investigator-max-turns 3 2> "$T/g.log"
+CODE=$?
+stop_mock
+check '[ $CODE -eq 1 ]' "G: exit 1 (got $CODE)"
+check '[ "$(summary "$T/g-traj.json" "s[\"investigatorTurns\"] == 3 and \"stopped after 3 turns\" in (s[\"investigatorError\"] or \"\")")" = True ]' "G: stopped after 3 turns, error in the trajectory"
+check '[ ! -e "$T/g-report.json" ]' "G: no report written"
 
 echo "== D/E: invalid limits refused at startup"
 harness --task "$T/task.txt" --out "$T/d.json" --state-dir "$T/sd" --step-budget 20000 --min-output 4000 \

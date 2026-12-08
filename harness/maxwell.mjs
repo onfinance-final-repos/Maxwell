@@ -2,8 +2,9 @@
 // Maxwell harness: two chains on pi's SDK.
 //
 //   explorer      agent loop with read-only tools; builds the system model (YAML) and UML views
-//   investigator  fresh session, no repository access; fixed reasoning steps over the model,
-//                 one behavioral-view fetch, then the final report
+//   investigator  fresh session, no repository access; one run on the task: reasons over the
+//                 JSON/YAML representation, fetches behavioral diagrams as often as it needs,
+//                 then writes the report
 //
 // Limits:
 //   - the JSON/YAML representation of the system the investigator reasons over (one YAML document:
@@ -17,6 +18,7 @@
 //   node maxwell.mjs --cwd <repo> --task <task.txt> --out <report.json> --agent-dir <dir>
 //                    [--model openai/gpt-6-sol] [--thinking medium] [--representation-budget 128000]
 //                    [--context-window N] [--step-budget N] [--min-output 16000] [--explorer-max-turns 30]
+//                    [--investigator-max-turns 30]
 //                    [--trajectory <trajectory.json>] [--state-dir <dir>] [--date YYYY-MM-DD]
 // The agent dir holds pi's models.json (base URL, API key, and per-model request fields such as
 // access_programs). PI_SDK points at pi's bundle (default /opt/pi/index.js).
@@ -47,6 +49,8 @@ const cfg = {
 	// --model-budget is the earlier name of --representation-budget.
 	representationBudget: Number(opt("representation-budget", opt("model-budget", 128_000))),
 	explorerMaxTurns: Number(opt("explorer-max-turns", 30)),
+	// Safety stop only (each turn is one model call); the investigator's flow is not prescribed.
+	investigatorMaxTurns: Number(opt("investigator-max-turns", 30)),
 	trajectory: opt("trajectory"),
 	stateDir: path.resolve(opt("state-dir", "/tmp/maxwell-state")),
 	// The date goes into both chains' system prompts, as in the harness design. Pass --date to make
@@ -204,7 +208,8 @@ const explorer = await createChain({
 });
 let explorerTurns = 0;
 explorer.session.subscribe((event) => {
-	if (event.type === "turn_end" && ++explorerTurns >= cfg.explorerMaxTurns) {
+	if (event.type !== "turn_end" || explorerTurns >= cfg.explorerMaxTurns) return; // stop once; ignore the aborted turn
+	if (++explorerTurns >= cfg.explorerMaxTurns) {
 		log(`explorer reached ${cfg.explorerMaxTurns} turns; stopping it`);
 		void explorer.session.abort();
 	}
@@ -262,18 +267,22 @@ log(
 );
 
 // ---------- chain 2: investigator ----------
+// One run on the standard user prompt (the task). No harness-imposed steps: the model reasons on its
+// own and calls get_behavior_view whenever and as often as it needs; the run ends with the report.
 let fetches = 0;
 let investigator; // assigned below; the tool reads its budget
 const getBehaviorViewTool = {
 	name: "get_behavior_view",
 	label: "Get behavioral view",
-	description: "Fetch one behavioral view (sequence, activity, state or timing) of the system by name.",
+	description:
+		"Fetch a behavioral diagram (PlantUML sequence, activity, state or timing) of the system by name. " +
+		"Call it as often as you need.",
 	parameters: objectSchema({ name: { type: "string" } }, ["name"]),
 	async execute(_id, params) {
-		if (++fetches > 1) return text("Only one behavioral view may be fetched. Continue with what you have.");
+		fetches++;
 		const v = behavioral.find((b) => b.name === params.name) ?? behavioral.find((b) => b.name.includes(params.name));
 		if (!v) return text(`No behavioral view named "${params.name}". Available: ${behavioral.map((b) => b.name).join(", ") || "none"}`);
-		// Fit the view into what is left of the next call's budget.
+		// Fit the view into what is left of the next call's limit.
 		const lastInput = investigator.budget.calls.at(-1)?.input ?? tokensOf(investigatorPrompt);
 		const room = cfg.stepBudget - cfg.minOutput - lastInput - 4_000;
 		let body = v.content;
@@ -286,25 +295,27 @@ investigator = await createChain({
 	systemPrompt: investigatorPrompt,
 	tools: [],
 	customTools: [getBehaviorViewTool],
-	trimContext: false,
+	trimContext: true,
 });
-const steps = JSON.parse(readPrompt("steps.json"));
-const stepLog = [];
-let investigatorError = null;
-for (const step of steps) {
-	investigator.session.setActiveToolsByName(step.tools);
-	const before = investigator.messages.length;
-	log(`investigator: ${step.id}`);
-	await investigator.session.prompt(fill(step.prompt, { TASK: cfg.task }));
-	const err = lastAssistantError(investigator.messages);
-	stepLog.push({ id: step.id, calls: investigator.messages.length - before, error: err });
-	if (err) {
-		investigatorError = investigator.budget.blocked.length
-			? `step ${step.id}: call blocked by the per-call limit (~${investigator.budget.blocked[0].estimatedInput} input tokens)`
-			: `step ${step.id}: ${err}`;
-		log(`investigator failed at ${investigatorError}`);
-		break;
+let investigatorTurns = 0;
+investigator.session.subscribe((event) => {
+	if (event.type !== "turn_end" || investigatorTurns >= cfg.investigatorMaxTurns) return; // stop once; ignore the aborted turn
+	if (++investigatorTurns >= cfg.investigatorMaxTurns) {
+		log(`investigator reached ${cfg.investigatorMaxTurns} turns; stopping it`);
+		void investigator.session.abort();
 	}
+});
+log("investigator: start");
+await investigator.session.prompt(cfg.task);
+let investigatorError = null;
+const investigatorLast = lastAssistantError(investigator.messages);
+if (investigatorLast) {
+	investigatorError = investigator.budget.blocked.length
+		? `call blocked by the per-call limit (~${investigator.budget.blocked[0].estimatedInput} input tokens)`
+		: investigatorTurns >= cfg.investigatorMaxTurns
+			? `stopped after ${cfg.investigatorMaxTurns} turns without a report`
+			: investigatorLast;
+	log(`investigator failed: ${investigatorError}`);
 }
 const finalText = investigatorError ? "" : (investigator.session.getLastAssistantText() ?? "");
 investigator.session.dispose();
@@ -333,7 +344,8 @@ const summary = {
 	explorerTrimmedToolResults: explorer.trimmed.count,
 	explorerError,
 	views: [...views.values()].map((v) => ({ kind: v.kind, name: v.name, tokens: tokensOf(v.content) })),
-	investigatorSteps: stepLog,
+	investigatorTurns,
+	investigatorTrimmedToolResults: investigator.trimmed.count,
 	investigatorError,
 	behavioralFetches: fetches,
 };
