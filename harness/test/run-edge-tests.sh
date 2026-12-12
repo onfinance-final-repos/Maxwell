@@ -13,6 +13,7 @@
 #   K  two diagrams saved in one response: tested one after the other, numbered 01 and 02, both kept
 #   L  explorer reading outside the repository (absolute, ../, ~, grep elsewhere): refused, never sent
 #   M  report line numbers: set from where each code snippet is in the file; unknown snippets recorded
+#   N  --max-cost: the run stops once its cost passes the limit, sends nothing more, exit 4
 #   D  --representation-budget leaving no room per call: refused at startup
 #   E  --step-budget above the model's context window: refused at startup
 #   F  representation.mjs and source.mjs unit tests
@@ -188,6 +189,21 @@ stop_mock
 check '[ $CODE -eq 0 ]' "M: exit 0 (got $CODE)"
 check '[ "$(python3 -c "import json,sys; c=json.load(open(sys.argv[1]))[\"vulnerabilities\"][0][\"chain\"]; print(c[0][\"start_line_number\"] == 81 and c[1][\"start_line_number\"] == 5)" "$T/m-report.json")" = True ]' "M: main.c 70 -> 81; unknown snippet left as written"
 check '[ "$(summary "$T/m-traj.json" "s[\"lineCheck\"][\"checked\"] == 2 and len(s[\"lineCheck\"][\"corrected\"]) == 1 and s[\"lineCheck\"][\"notFound\"][0][\"reason\"] == \"snippet not in file\"")" = True ]' "M: correction and missing snippet recorded"
+
+echo "== N: spending stop"
+start_mock "$T/c.json"
+harness --task "$T/task.txt" --out "$T/n-report.json" --state-dir "$T/sn" --trajectory "$T/n-traj.json" --max-cost 0.000001 2> "$T/n.log"
+CODE=$?
+stop_mock
+check '[ $CODE -eq 4 ]' "N: exit 4 (got $CODE)"
+check '[ "$(wc -l < "$REQ" | tr -d " ")" = 1 ] && grep -q "passed --max-cost" "$T/n.log"' "N: stopped after the first call; no further request sent"
+start_mock "$T/c.json"
+harness --task "$T/task.txt" --out "$T/n2-report.json" --state-dir "$T/sn2" --trajectory "$T/n2-traj.json" --max-cost 0.03 2> "$T/n2.log"
+CODE=$?
+N2=$(wc -l < "$REQ" | tr -d " ")
+stop_mock
+check '[ $CODE -eq 4 ] && [ "$N2" -gt 2 ] && [ "$N2" -lt 15 ] && [ ! -e "$T/n2-report.json" ]' "N: stopped mid-run at \$0.03 after $N2 of 15 requests, exit $CODE, no report"
+check '[ "$(summary "$T/n2-traj.json" "s[\"stoppedAtMaxCost\"] is True and s[\"maxCost\"] == 0.03")" = True ]' "N: recorded in the trajectory"
 
 echo "== D/E: invalid limits refused at startup"
 harness --task "$T/task.txt" --out "$T/d.json" --state-dir "$T/sd" --step-budget 20000 --min-output 4000 \

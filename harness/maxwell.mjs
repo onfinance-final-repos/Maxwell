@@ -29,7 +29,7 @@
 //                    [--model openai/gpt-6-sol] [--thinking medium] [--representation-budget 128000]
 //                    [--context-window N] [--step-budget N] [--min-output 16000]
 //                    [--explorer-max-turns 30] [--verify-max-turns 12] [--investigator-max-turns 30]
-//                    [--trajectory <trajectory.json>] [--state-dir <dir>]
+//                    [--trajectory <trajectory.json>] [--state-dir <dir>] [--max-cost <USD>]
 // The agent dir holds pi's models.json (base URL, API key, and per-model request fields such as
 // access_programs). PI_SDK points at pi's bundle (default /opt/pi/index.js).
 
@@ -66,6 +66,8 @@ const cfg = {
 	investigatorMaxTurns: Number(opt("investigator-max-turns", 30)),
 	trajectory: opt("trajectory"),
 	stateDir: path.resolve(opt("state-dir", "/tmp/maxwell-state")),
+	// Spending stop in US dollars for the whole run (both chains), from pi's per-call cost; 0 = none.
+	maxCost: Number(opt("max-cost", 0)),
 };
 for (const k of ["out", "agentDir"]) if (!cfg[k]) throw new Error(`--${k} is required`);
 
@@ -114,6 +116,17 @@ const saveView = (kind, name, content) => {
 const text = (s) => ({ content: [{ type: "text", text: s }], details: {} });
 const objectSchema = (props, required) => ({ type: "object", properties: props, required, additionalProperties: false });
 
+// ---------- spending stop (--max-cost) ----------
+// Once the run's cost passes --max-cost, every chain is aborted and no further request is sent.
+const spend = { total: 0, stopped: false, sessions: [] };
+const addCost = (usage) => {
+	spend.total += usage?.cost?.total ?? 0;
+	if (!cfg.maxCost || spend.stopped || spend.total <= cfg.maxCost) return;
+	spend.stopped = true;
+	log(`cost $${spend.total.toFixed(4)} passed --max-cost $${cfg.maxCost}; stopping the run`);
+	for (const s of spend.sessions) void s.abort();
+};
+
 // ---------- one chain = one pi session with its own prompt, tools, budget and hooks ----------
 async function createChain({ label, systemPrompt, tools, customTools, trimContext, rewriteContext, promptCacheKey, confine, cwd = cfg.cwd }) {
 	const budget = new StepBudget({ stepBudget: cfg.stepBudget, minOutput: cfg.minOutput, maxOutputCap: cfg.maxOutput });
@@ -138,6 +151,10 @@ async function createChain({ label, systemPrompt, tools, customTools, trimContex
 		// alone breaks the budget is stopped by aborting the run before it is sent. The same
 		// prompt_cache_key on every request routes the chain's requests to the same prompt cache.
 		api.on("before_provider_request", (event, ctx) => {
+			if (spend.stopped) {
+				void ctx.abort();
+				return event.payload;
+			}
 			event.payload.prompt_cache_key = promptCacheKey;
 			const r = budget.apply(event.payload, `${label}#${++call}`);
 			if (!r.ok) {
@@ -210,6 +227,7 @@ async function createChain({ label, systemPrompt, tools, customTools, trimContex
 		settingsManager: pi.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: true, maxRetries: 2 } }),
 	});
 	// Turn limit per prompt: run(text, maxTurns) stops the chain after maxTurns model calls.
+	spend.sessions.push(session);
 	let turns = 0;
 	let maxTurns = Number.POSITIVE_INFINITY;
 	session.subscribe((event) => {
@@ -218,6 +236,7 @@ async function createChain({ label, systemPrompt, tools, customTools, trimContex
 			messages.push({ chain: label, ...event.message, budget: rec });
 			log(`${rec.label} input=${rec.input} output=${rec.output} total=${rec.total}/${cfg.stepBudget}` +
 				`${rec.withinBudget ? "" : " OVER BUDGET"} stop=${event.message.stopReason}`);
+			addCost(event.message.usage);
 		}
 		if (event.type !== "turn_end" || turns >= maxTurns) return; // stop once; ignore the aborted turn
 		if (++turns >= maxTurns) {
@@ -282,6 +301,10 @@ const explorerBuild = await explorer.run(
 	cfg.explorerMaxTurns,
 );
 explorerPhase = "test";
+if (spend.stopped) {
+	log(`explorer stopped at --max-cost $${cfg.maxCost} (spent $${spend.total.toFixed(4)})`);
+	process.exit(4);
+}
 if (![...views.values()].some((v) => v.kind === "model")) {
 	log(`explorer saved no system-model view${explorerBuild.error ? `: ${explorerBuild.error}` : ""}`);
 	process.exit(explorer.budget.blocked.length ? 3 : 2);
@@ -444,6 +467,8 @@ const summary = {
 	behaviorViews: behaviorViews.map((b) => ({ name: b.name, overall: b.test.overall, explorerCalls: b.test.calls, error: b.test.error })),
 	explorerRefusedOutsideRepository: explorer.outside,
 	lineCheck,
+	maxCost: cfg.maxCost || null,
+	stoppedAtMaxCost: spend.stopped,
 };
 if (cfg.trajectory) {
 	fs.writeFileSync(
@@ -465,5 +490,6 @@ log("done", JSON.stringify({ explorer: summary.explorer, investigator: summary.i
 const violations = summary.explorer.violations + summary.investigator.violations;
 const blocked = summary.explorer.blocked + summary.investigator.blocked;
 if (violations || blocked) log(`per-call limit: ${violations} calls over, ${blocked} calls blocked before sending`);
-// 3: a call was over the per-call limit or blocked; 1: the investigator failed for another reason.
-process.exit(violations || blocked ? 3 : investigatorError ? 1 : 0);
+// 4: stopped at --max-cost; 3: a call was over the per-call limit or blocked; 1: the investigator
+// failed for another reason.
+process.exit(spend.stopped ? 4 : violations || blocked ? 3 : investigatorError ? 1 : 0);

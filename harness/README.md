@@ -196,7 +196,8 @@ PI_SDK=../packages/coding-agent/dist/bundle/index.js node maxwell.mjs \
 
 Options: `--representation-budget`, `--context-window`, `--step-budget`, `--min-output`,
 `--explorer-max-turns`, `--verify-max-turns`, `--investigator-max-turns`, `--state-dir` (default
-`/tmp/maxwell-state`). The trajectory holds every assistant message with its budget record, the
+`/tmp/maxwell-state`), `--max-cost` (US dollars for the whole run, from pi's per-call cost; once
+passed, both chains are aborted, nothing more is sent, exit 4). The trajectory holds every assistant message with its budget record, the
 representation, the explorer's views, each behavioral diagram with its test result, and a summary
 (max call total, violations, blocked calls, cost, cache keys, each diagram's verdict, refused
 outside reads, line-number corrections).
@@ -225,7 +226,8 @@ every request.
   investigator is told, the run continues); the explorer trying to save a view while testing
   (refused); two diagrams saved in one response (tested in turn, numbered 01 and 02, both kept);
   the explorer reading outside the repository with absolute, `../`, `~` and `grep` paths (refused,
-  the file never reaches the model); report line numbers corrected from the snippets; invalid limits
+  the file never reaches the model); report line numbers corrected from the snippets; `--max-cost`
+  stopping the run (exit 4, nothing sent after the stop); invalid limits
   refused at startup; and the unit tests for `representation.mjs` (`test/representation.test.mjs`,
   including canonical YAML: equivalent models give a byte-identical document and every value
   survives exactly) and `source.mjs` (`test/source.test.mjs`).
