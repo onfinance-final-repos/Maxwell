@@ -39,6 +39,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StepBudget } from "./budget.mjs";
 import { buildRepresentation } from "./representation.mjs";
+import { confineTo, correctLines } from "./source.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const pi = await import(process.env.PI_SDK || "/opt/pi/index.js");
@@ -114,13 +115,25 @@ const text = (s) => ({ content: [{ type: "text", text: s }], details: {} });
 const objectSchema = (props, required) => ({ type: "object", properties: props, required, additionalProperties: false });
 
 // ---------- one chain = one pi session with its own prompt, tools, budget and hooks ----------
-async function createChain({ label, systemPrompt, tools, customTools, trimContext, rewriteContext, promptCacheKey, cwd = cfg.cwd }) {
+async function createChain({ label, systemPrompt, tools, customTools, trimContext, rewriteContext, promptCacheKey, confine, cwd = cfg.cwd }) {
 	const budget = new StepBudget({ stepBudget: cfg.stepBudget, minOutput: cfg.minOutput, maxOutputCap: cfg.maxOutput });
 	const messages = [];
 	const trimmed = { count: 0 };
+	const outside = []; // tool calls refused because their path is outside the repository
 	let call = 0;
 	const extension = (api) => {
 		for (const t of customTools) api.registerTool(t);
+		// pi's file tools accept absolute and ~ paths; refuse any call whose path (symlinks resolved)
+		// is outside the repository under review.
+		if (confine) {
+			const inside = confineTo(cwd);
+			api.on("tool_call", (event) => {
+				if (!["read", "grep", "find", "ls"].includes(event.toolName) || inside(event.input?.path)) return;
+				outside.push({ tool: event.toolName, path: String(event.input?.path) });
+				log(`${label} refused ${event.toolName} outside the repository: ${event.input?.path}`);
+				return { block: true, reason: "Only files inside the repository under review can be read." };
+			});
+		}
 		// Cap every request: max_output_tokens = budget - estimated input. A request whose input
 		// alone breaks the budget is stopped by aborting the run before it is sent. The same
 		// prompt_cache_key on every request routes the chain's requests to the same prompt cache.
@@ -232,7 +245,7 @@ async function createChain({ label, systemPrompt, tools, customTools, trimContex
 					: err;
 		return { turns, calls: messages.length - before, error, text: error ? "" : (session.getLastAssistantText() ?? "") };
 	};
-	return { session, budget, messages, trimmed, run };
+	return { session, budget, messages, trimmed, outside, run };
 }
 
 // ---------- chain 1: explorer ----------
@@ -258,6 +271,7 @@ const explorer = await createChain({
 	tools: ["ls", "find", "grep", "read"],
 	customTools: [saveViewTool],
 	trimContext: true,
+	confine: true,
 	promptCacheKey: cacheKey("explorer", explorerPrompt, cfg.task),
 });
 log("explorer: start");
@@ -346,14 +360,19 @@ const saveBehaviorViewTool = {
 		"creates a vulnerability. The explorer, which can read the code, tests it; the diagram and the test " +
 		"result are added to the list of diagrams you saved. Call it as often as you need.",
 	parameters: objectSchema({ name: { type: "string" }, content: { type: "string" } }, ["name", "content"]),
+	// One explorer session tests every diagram, so saves made in the same turn run one at a time.
+	executionMode: "sequential",
 	async execute(_id, params) {
 		const name = safeName(params.name);
-		fs.writeFileSync(path.join(cfg.stateDir, `behavioral--${String(behaviorViews.length + 1).padStart(2, "0")}-${name}.puml`), params.content);
+		const n = behaviorViews.length + 1;
+		fs.writeFileSync(path.join(cfg.stateDir, `behavioral--${String(n).padStart(2, "0")}-${name}.puml`), params.content);
 		log(`investigator saved behavioral/${name}; explorer: testing it`);
-		const result = await explorer.run(
-			fill(readPrompt("verify.md"), { NAME: name, DIAGRAM: params.content }),
-			cfg.verifyMaxTurns,
-		);
+		let result;
+		try {
+			result = await explorer.run(fill(readPrompt("verify.md"), { NAME: name, DIAGRAM: params.content }), cfg.verifyMaxTurns);
+		} catch (e) {
+			result = { calls: 0, error: `test failed: ${e.message}`, text: "" };
+		}
 		const overall = (result.text.match(/Overall:\s*(confirmed|refuted|partly confirmed)/i) ?? [])[1]?.toLowerCase() ?? null;
 		behaviorViews.push({ name, content: params.content, test: { overall, calls: result.calls, error: result.error, text: result.text } });
 		return text(`saved behavioral/${name}; tested (overall: ${overall ?? "unclear"}). See the list of saved diagrams.`);
@@ -385,10 +404,20 @@ investigator.session.dispose();
 explorer.session.dispose();
 
 // ---------- report and trajectory ----------
+// Line numbers in the report are set from where each code_snippet is in its file (see source.mjs).
+let lineCheck = null;
 if (!investigatorError) {
 	const finalText = investigatorRun.text;
 	const jsonStart = finalText.indexOf("{");
-	const reportText = jsonStart >= 0 ? finalText.slice(jsonStart, finalText.lastIndexOf("}") + 1) : finalText;
+	let reportText = jsonStart >= 0 ? finalText.slice(jsonStart, finalText.lastIndexOf("}") + 1) : finalText;
+	try {
+		const report = JSON.parse(reportText);
+		lineCheck = correctLines(report, cfg.cwd);
+		reportText = JSON.stringify(report, null, 2);
+		log(`line numbers: ${lineCheck.checked} checked, ${lineCheck.corrected.length} corrected, ${lineCheck.notFound.length} snippets not found`);
+	} catch (e) {
+		log(`report is not valid JSON; written as returned (${e.message})`);
+	}
 	fs.mkdirSync(path.dirname(path.resolve(cfg.out)), { recursive: true });
 	fs.writeFileSync(cfg.out, reportText);
 }
@@ -413,6 +442,8 @@ const summary = {
 	investigatorLedgerCompactedEntries: ledgerCompacted,
 	investigatorError,
 	behaviorViews: behaviorViews.map((b) => ({ name: b.name, overall: b.test.overall, explorerCalls: b.test.calls, error: b.test.error })),
+	explorerRefusedOutsideRepository: explorer.outside,
+	lineCheck,
 };
 if (cfg.trajectory) {
 	fs.writeFileSync(

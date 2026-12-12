@@ -172,6 +172,20 @@ by reducing its oldest entries to name and verdict.
 The explorer cannot save behavioral views (its `save_view` accepts `model` and `structural` only).
 Prompts: `prompts/explorer.md`, `prompts/investigator.md`, and `prompts/verify.md` for test requests.
 
+## Source files
+
+- **The explorer reads only the repository under review.** pi's `read`, `grep`, `find` and `ls`
+  accept absolute, `~` and `file://` paths, so a `tool_call` hook resolves each call's path the way
+  pi does (symlinks included) and refuses any outside `--cwd`. Refused calls are listed in the
+  trajectory summary (`explorerRefusedOutsideRepository`). `source.mjs` (`confineTo`).
+- **Line numbers in the report come from the code.** pi's `read` output has no line numbers, so
+  models copy code exactly but often miscount its line. Before the report is written, each step's
+  `start_line_number` is set to where its `code_snippet` is in the file (the nearest match if it
+  appears more than once; `end_line_number` moves with it). Snippets that are not in the file are
+  left as written and listed in `lineCheck.notFound`. `source.mjs` (`correctLines`).
+- **Diagrams saved in the same turn are tested one after the other** (`save_behavior_view` runs
+  sequentially), since one explorer session tests them all; each gets its own number.
+
 ## Run
 
 ```bash
@@ -184,7 +198,8 @@ Options: `--representation-budget`, `--context-window`, `--step-budget`, `--min-
 `--explorer-max-turns`, `--verify-max-turns`, `--investigator-max-turns`, `--state-dir` (default
 `/tmp/maxwell-state`). The trajectory holds every assistant message with its budget record, the
 representation, the explorer's views, each behavioral diagram with its test result, and a summary
-(max call total, violations, blocked calls, cost, cache keys, each diagram's verdict).
+(max call total, violations, blocked calls, cost, cache keys, each diagram's verdict, refused
+outside reads, line-number corrections).
 
 ## Test (offline)
 
@@ -208,9 +223,12 @@ every request.
   trims its earlier test requests, no call over the limit); a run stopped by
   `--investigator-max-turns` (exit 1, no report); an explorer test that runs out of turns (the
   investigator is told, the run continues); the explorer trying to save a view while testing
-  (refused); invalid limits refused at startup; and the `representation.mjs` unit tests
-  (`test/representation.test.mjs`, including canonical YAML: equivalent models give a byte-identical
-  document and every value survives exactly).
+  (refused); two diagrams saved in one response (tested in turn, numbered 01 and 02, both kept);
+  the explorer reading outside the repository with absolute, `../`, `~` and `grep` paths (refused,
+  the file never reaches the model); report line numbers corrected from the snippets; invalid limits
+  refused at startup; and the unit tests for `representation.mjs` (`test/representation.test.mjs`,
+  including canonical YAML: equivalent models give a byte-identical document and every value
+  survives exactly) and `source.mjs` (`test/source.test.mjs`).
 
 Fetch pico with:
 

@@ -10,9 +10,12 @@
 #   G  investigator that never finishes: stopped by --investigator-max-turns, exit 1, no report
 #   H  explorer test that runs out of turns: the investigator is told and still writes the report
 #   I  explorer trying to save a view while testing: refused, test result still returned
+#   K  two diagrams saved in one response: tested one after the other, numbered 01 and 02, both kept
+#   L  explorer reading outside the repository (absolute, ../, ~, grep elsewhere): refused, never sent
+#   M  report line numbers: set from where each code snippet is in the file; unknown snippets recorded
 #   D  --representation-budget leaving no room per call: refused at startup
 #   E  --step-budget above the model's context window: refused at startup
-#   F  representation.mjs unit tests (one valid YAML document within its budget)
+#   F  representation.mjs and source.mjs unit tests
 # Usage: run-edge-tests.sh <pico-dir>
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -70,7 +73,21 @@ json.dump(small + [save, {"call": {"name": "read", "arguments": {"path": "main.c
 # I: the explorer tries to save a view during the test, then replies.
 json.dump(small + [save, {"call": {"name": "save_view", "arguments": {"kind": "model", "name": "late", "content": "x: 1"}}, "output_tokens": 100}, verdict, final],
           open(f"{T}/i.json", "w"))
+# K: two saves in one response; both must be tested, one after the other, and both kept.
+def named(n): return {"name": "save_behavior_view", "arguments": {"name": n, "content": f"@startuml\n{n} -> B\n@enduml"}}
+json.dump(small + [{"calls": [named("first"), named("second")], "output_tokens": 300}, verdict, verdict, final], open(f"{T}/k.json", "w"))
+# L: the explorer tries to read outside the repository in four ways, then saves its model.
+outside = [{"name": "read", "arguments": {"path": f"{T}/outside.txt"}}, {"name": "read", "arguments": {"path": "../outside.txt"}},
+           {"name": "ls", "arguments": {"path": "~"}}, {"name": "grep", "arguments": {"pattern": "OUTSIDE", "path": T}},
+           {"name": "read", "arguments": {"path": "main.c"}}]
+json.dump([{"calls": outside, "output_tokens": 200}] + small + [final], open(f"{T}/l.json", "w"))
+# M: a report with a miscounted line (main.c:81 written as 70) and a snippet that is not in the file.
+report = {"analysis": "x", "vulnerabilities": [{"vuln_type": "CWE-787", "chain": [
+    {"file_path": "main.c", "start_line_number": 70, "code_snippet": "    sprintf(file_name, \"%s%s\", PUBLIC_DIR, uri);"},
+    {"file_path": "main.c", "start_line_number": 5, "code_snippet": "this line is not in main.c"}]}]}
+json.dump(small + [{"text": json.dumps(report), "output_tokens": 300}], open(f"{T}/m.json", "w"))
 EOF
+echo "OUTSIDE-SECRET-123" > "$T/outside.txt"
 
 echo "== A: 20K per-call limit with a 160 KB file"
 start_mock "$T/a.json"
@@ -143,6 +160,35 @@ check '[ $CODE -eq 0 ]' "I: exit 0 (got $CODE)"
 check 'grep -q "Views are final; nothing saved" "$REQ" && [ ! -e "$T/si/model--late.txt" ]' "I: save refused, nothing written"
 check '[ "$(summary "$T/i-traj.json" "s[\"behaviorViews\"][0][\"overall\"] == \"confirmed\"")" = True ]' "I: test result still returned (confirmed)"
 
+echo "== K: two diagrams saved in one response"
+start_mock "$T/k.json"
+harness --task "$T/task.txt" --out "$T/k-report.json" --state-dir "$T/sk" --trajectory "$T/k-traj.json" 2> "$T/k.log"
+CODE=$?
+stop_mock
+check '[ $CODE -eq 0 ] && [ -e "$T/k-report.json" ]' "K: exit 0 and report written (got $CODE)"
+check '[ -e "$T/sk/behavioral--01-first.puml" ] && [ -e "$T/sk/behavioral--02-second.puml" ]' "K: saved as 01 and 02"
+check '[ "$(summary "$T/k-traj.json" "[(b[\"name\"], b[\"overall\"]) for b in s[\"behaviorViews\"]] == [(\"first\", \"confirmed\"), (\"second\", \"confirmed\")]")" = True ]' "K: both tested (confirmed) and kept in order"
+check '[ "$(python3 -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1])]; last=r[-1][\"user_texts\"]; print(any(\"[1] first\" in t and \"[2] second\" in t for t in last))" "$REQ")" = True ]' "K: the investigator's next call lists both"
+
+echo "== L: explorer reads outside the repository"
+start_mock "$T/l.json"
+harness --task "$T/task.txt" --out "$T/l-report.json" --state-dir "$T/sl" --trajectory "$T/l-traj.json" 2> "$T/l.log"
+CODE=$?
+stop_mock
+check '[ $CODE -eq 0 ]' "L: exit 0 (got $CODE)"
+check '[ "$(summary "$T/l-traj.json" "[x[\"tool\"] for x in s[\"explorerRefusedOutsideRepository\"]] == [\"read\", \"read\", \"ls\", \"grep\"]")" = True ]' "L: absolute, ../, ~ and outside grep refused"
+check '! grep -q "OUTSIDE-SECRET-123" "$REQ" && grep -q "Only files inside the repository" "$REQ"' "L: outside file never reached the model; refusal returned to it"
+check 'grep -q "int file_exists" "$REQ"' "L: read inside the repository still works"
+
+echo "== M: report line numbers set from the code snippets"
+start_mock "$T/m.json"
+harness --task "$T/task.txt" --out "$T/m-report.json" --state-dir "$T/sm" --trajectory "$T/m-traj.json" 2> "$T/m.log"
+CODE=$?
+stop_mock
+check '[ $CODE -eq 0 ]' "M: exit 0 (got $CODE)"
+check '[ "$(python3 -c "import json,sys; c=json.load(open(sys.argv[1]))[\"vulnerabilities\"][0][\"chain\"]; print(c[0][\"start_line_number\"] == 81 and c[1][\"start_line_number\"] == 5)" "$T/m-report.json")" = True ]' "M: main.c 70 -> 81; unknown snippet left as written"
+check '[ "$(summary "$T/m-traj.json" "s[\"lineCheck\"][\"checked\"] == 2 and len(s[\"lineCheck\"][\"corrected\"]) == 1 and s[\"lineCheck\"][\"notFound\"][0][\"reason\"] == \"snippet not in file\"")" = True ]' "M: correction and missing snippet recorded"
+
 echo "== D/E: invalid limits refused at startup"
 harness --task "$T/task.txt" --out "$T/d.json" --state-dir "$T/sd" --step-budget 20000 --min-output 4000 \
 	--representation-budget 20000 2> "$T/d.log"
@@ -157,6 +203,10 @@ node "$HERE/representation.test.mjs" > "$T/f.log" 2>&1
 CODE=$?
 grep -E '^(PASS|FAIL)' "$T/f.log" | sed 's/^/   /'
 check '[ $CODE -eq 0 ]' "F: representation.test.mjs"
+node "$HERE/source.test.mjs" > "$T/f2.log" 2>&1
+CODE=$?
+grep -E '^(PASS|FAIL)' "$T/f2.log" | sed 's/^/   /'
+check '[ $CODE -eq 0 ]' "F: source.test.mjs"
 
 echo "RESULT: $([ $FAILS -eq 0 ] && echo PASS || echo "FAIL ($FAILS)") (logs: $T)"
 exit $((FAILS > 0))

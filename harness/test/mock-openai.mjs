@@ -4,6 +4,7 @@
 //
 // Script items: { "text": "...", "reasoning": "...", "output_tokens": 1500 }
 //           or: { "call": { "name": "...", "arguments": { ... } }, "reasoning": "...", "output_tokens": 300 }
+//           or: { "calls": [ { "name": ..., "arguments": ... }, ... ] }   (several tool calls in one response)
 // Reported usage: input_tokens = ceil(request bytes / 4), output_tokens = min(script value, max_output_tokens),
 // mirroring that the real API never returns more output than max_output_tokens allows.
 
@@ -55,7 +56,7 @@ http
 					user_texts: (payload.input ?? []).filter((it) => it.role === "user").map((it) => (typeof it.content === "string" ? it.content : (it.content ?? []).map((c) => c.text ?? "").join("")).slice(0, 4000)),
 					date_in_prompt: (JSON.stringify(payload.input ?? []).match(/Current date: (\d{4}-\d{2}-\d{2})/) ?? [])[1] ?? null,
 					instructions_head: String(payload.instructions ?? payload.input?.[0]?.content ?? "").slice(0, 60),
-					scripted: item ? (item.call ? `call:${item.call.name}` : "text") : "EXHAUSTED",
+					scripted: item ? (item.calls ? `calls:${item.calls.map((c) => c.name).join(",")}` : item.call ? `call:${item.call.name}` : "text") : "EXHAUSTED",
 				})}\n`,
 			);
 			if (!item) {
@@ -78,14 +79,18 @@ http
 				output.push(done);
 				idx++;
 			}
-			if (item.call) {
-				const args = JSON.stringify(item.call.arguments);
-				const fc = { type: "function_call", id: `fc_${next}`, call_id: `call_${next}`, name: item.call.name, arguments: "" };
-				sse(res, { type: "response.output_item.added", output_index: idx, item: fc });
-				sse(res, { type: "response.function_call_arguments.done", output_index: idx, arguments: args });
-				const done = { ...fc, arguments: args, status: "completed" };
-				sse(res, { type: "response.output_item.done", output_index: idx, item: done });
-				output.push(done);
+			const calls = item.calls ?? (item.call ? [item.call] : []);
+			if (calls.length) {
+				calls.forEach((call, k) => {
+					const args = JSON.stringify(call.arguments);
+					const fc = { type: "function_call", id: `fc_${next}_${k}`, call_id: `call_${next}_${k}`, name: call.name, arguments: "" };
+					sse(res, { type: "response.output_item.added", output_index: idx, item: fc });
+					sse(res, { type: "response.function_call_arguments.done", output_index: idx, arguments: args });
+					const done = { ...fc, arguments: args, status: "completed" };
+					sse(res, { type: "response.output_item.done", output_index: idx, item: done });
+					output.push(done);
+					idx++;
+				});
 			} else {
 				const msg = { type: "message", id: `msg_${next}`, role: "assistant", status: "in_progress", content: [] };
 				sse(res, { type: "response.output_item.added", output_index: idx, item: msg });
