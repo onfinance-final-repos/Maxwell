@@ -75,40 +75,87 @@ function snippetStarts(fileText, snippet) {
 	return full.length ? full : starts(1);
 }
 
+// All files under root (relative paths), skipping .git and node_modules; built once, on first need.
+function listFiles(root) {
+	const out = [];
+	const walk = (dir, rel) => {
+		let entries;
+		try {
+			entries = fs.readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const e of entries) {
+			if (e.name === ".git" || e.name === "node_modules") continue;
+			const r = rel ? `${rel}/${e.name}` : e.name;
+			if (e.isDirectory()) walk(path.join(dir, e.name), r);
+			else if (e.isFile()) out.push(r);
+		}
+	};
+	walk(root, "");
+	return out;
+}
+
 export function correctLines(report, root) {
 	const inside = confineTo(root);
-	const result = { checked: 0, corrected: [], notFound: [] };
+	const result = { checked: 0, corrected: [], pathsCompleted: [], notFound: [] };
 	const files = new Map();
-	const read = (fp) => {
-		if (!files.has(fp)) {
-			let text = null;
-			for (const cand of [fp, fp.replace(/^\/?workspace\//, ""), fp.replace(/^\.\//, "")]) {
-				const abs = path.resolve(root, cand);
-				if (!inside(abs)) continue;
-				try {
-					text = fs.readFileSync(abs, "utf8");
-					break;
-				} catch {}
-			}
-			files.set(fp, text);
+	let all = null;
+	const load = (rel) => {
+		const abs = path.resolve(root, rel);
+		if (!inside(abs)) return null;
+		try {
+			return fs.readFileSync(abs, "utf8");
+		} catch {
+			return null;
 		}
-		return files.get(fp);
+	};
+	// The file's text and its path relative to root. A path written relative to a subdirectory
+	// (e.g. api/router.py for src/pkg/api/router.py) is completed when exactly one file ends with it,
+	// or exactly one such file contains the snippet.
+	const read = (fp, snippet) => {
+		const key = `${fp}\0${snippet}`;
+		if (files.has(key)) return files.get(key);
+		let found = null;
+		for (const cand of [fp, fp.replace(/^\/?workspace\//, ""), fp.replace(/^\.\//, "")]) {
+			const text = load(cand);
+			if (text !== null) {
+				found = { text, rel: cand };
+				break;
+			}
+		}
+		if (!found && !path.isAbsolute(fp) && !fp.split(/[\\/]/).includes("..")) {
+			all ??= listFiles(root);
+			const tail = `/${fp.replace(/^\.\//, "")}`;
+			const matches = all.filter((f) => `/${f}`.endsWith(tail));
+			const withSnippet = matches.filter((f) => snippetStarts(load(f) ?? "", snippet).length);
+			const pick = matches.length === 1 ? matches[0] : withSnippet.length === 1 ? withSnippet[0] : null;
+			if (pick) found = { text: load(pick), rel: pick };
+		}
+		files.set(key, found);
+		return found;
 	};
 	const visit = (o) => {
 		if (Array.isArray(o)) return o.forEach(visit);
 		if (!o || typeof o !== "object") return;
 		if (typeof o.file_path === "string" && typeof o.code_snippet === "string" && o.code_snippet.trim()) {
 			result.checked++;
-			const text = read(o.file_path);
+			const file = read(o.file_path, o.code_snippet);
 			const at = Number(o.start_line_number);
-			const starts = text === null ? [] : snippetStarts(text, o.code_snippet);
+			const starts = file ? snippetStarts(file.text, o.code_snippet) : [];
 			if (!starts.length) {
-				result.notFound.push({ file_path: o.file_path, start_line_number: o.start_line_number, reason: text === null ? "file not found" : "snippet not in file" });
-			} else if (!starts.includes(at)) {
-				const best = starts.reduce((a, b) => (Math.abs(b - at) < Math.abs(a - at) ? b : a));
-				if (Number.isFinite(Number(o.end_line_number)) && Number.isFinite(at)) o.end_line_number = Number(o.end_line_number) + (best - at);
-				result.corrected.push({ file_path: o.file_path, from: o.start_line_number, to: best });
-				o.start_line_number = best;
+				result.notFound.push({ file_path: o.file_path, start_line_number: o.start_line_number, reason: file ? "snippet not in file" : "file not found" });
+			} else {
+				if (file.rel !== o.file_path && !o.file_path.endsWith(file.rel)) {
+					result.pathsCompleted.push({ from: o.file_path, to: file.rel });
+					o.file_path = file.rel;
+				}
+				if (!starts.includes(at)) {
+					const best = starts.reduce((a, b) => (Math.abs(b - at) < Math.abs(a - at) ? b : a));
+					if (Number.isFinite(Number(o.end_line_number)) && Number.isFinite(at)) o.end_line_number = Number(o.end_line_number) + (best - at);
+					result.corrected.push({ file_path: o.file_path, from: o.start_line_number, to: best });
+					o.start_line_number = best;
+				}
 			}
 		}
 		for (const v of Object.values(o)) if (v && typeof v === "object") visit(v);

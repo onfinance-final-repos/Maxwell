@@ -57,5 +57,21 @@ check(c[3].start_line_number === 1, "/workspace/ prefix resolved");
 check(r.notFound.length === 2 && r.notFound[0].reason === "snippet not in file" && r.notFound[1].reason === "file not found", "missing snippet and file outside the repository reported, not read");
 check(r.corrected.length === 3, `3 corrections recorded (got ${r.corrected.length})`);
 
+// Paths written relative to a subdirectory are completed from the repository's files.
+fs.mkdirSync(path.join(repo, "pkg", "api"), { recursive: true });
+fs.mkdirSync(path.join(repo, "other", "api"), { recursive: true });
+fs.writeFileSync(path.join(repo, "pkg", "api", "router.py"), "x = 1\napp.include_router(dev)\n");
+fs.writeFileSync(path.join(repo, "other", "api", "router.py"), "y = 2\n");
+fs.writeFileSync(path.join(repo, "pkg", "api", "only.py"), "a\nb\nreturn secret\n");
+const r2 = { chain: [
+	{ file_path: "api/only.py", start_line_number: 1, code_snippet: "return secret" },
+	{ file_path: "api/router.py", start_line_number: 9, code_snippet: "app.include_router(dev)" },
+	{ file_path: "api/router.py", start_line_number: 1, code_snippet: "not anywhere" },
+] };
+const res2 = correctLines(r2, repo);
+check(r2.chain[0].file_path === "pkg/api/only.py" && r2.chain[0].start_line_number === 3, "unique suffix completed to the full path, line set");
+check(r2.chain[1].file_path === "pkg/api/router.py" && r2.chain[1].start_line_number === 2, "two files end with the path: the one holding the snippet chosen");
+check(r2.chain[2].file_path === "api/router.py" && res2.notFound.length === 1 && res2.pathsCompleted.length === 2, "ambiguous path without the snippet left as written and reported");
+
 fs.rmSync(T, { recursive: true, force: true });
 process.exit(fails ? 1 : 0);

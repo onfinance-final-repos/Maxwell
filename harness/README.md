@@ -187,8 +187,10 @@ Prompts: `prompts/explorer.md`, `prompts/investigator.md`, and `prompts/verify.m
 - **Line numbers in the report come from the code.** pi's `read` output has no line numbers, so
   models copy code exactly but often miscount its line. Before the report is written, each step's
   `start_line_number` is set to where its `code_snippet` is in the file (the nearest match if it
-  appears more than once; `end_line_number` moves with it). Snippets that are not in the file are
-  left as written and listed in `lineCheck.notFound`. `source.mjs` (`correctLines`).
+  appears more than once; `end_line_number` moves with it). A path written relative to a
+  subdirectory (`api/router.py` for `src/pkg/api/router.py`) is completed when exactly one file ends
+  with it, or exactly one such file holds the snippet (`lineCheck.pathsCompleted`). Snippets that
+  are not found are left as written and listed in `lineCheck.notFound`. `source.mjs` (`correctLines`).
 - **Diagrams saved in the same turn are tested one after the other** (`save_behavior_view` runs
   sequentially), since one explorer session tests them all; each gets its own number.
 
