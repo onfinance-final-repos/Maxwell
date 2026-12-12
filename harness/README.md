@@ -73,14 +73,20 @@ output. The window comes from pi's model metadata, for example 272K for `gpt-6-s
 - Before each request the harness estimates the input from the serialized request and sets
   `max_output_tokens = min(model maximum, limit - input - 1,000)`.
 - The estimate is conservative (3 bytes per token) and is recalibrated from the provider's reported
-  usage after each call. The reported input + output of each call is recorded and checked.
+  usage after each call. Encrypted reasoning passed back to the API is counted at 40 bytes per
+  token: the API bills it at about its reasoning-token count (2,700 encrypted bytes measured as ~35
+  input tokens), and counting it as text made long explorer histories look twice their size. The
+  reported input + output of each call is recorded and checked.
 - If the input alone leaves less than `--min-output` (default 16,000) tokens, the call is **blocked
   before it is sent** and the harness exits with code 3, in either chain. It also exits with code 3
   when any call's reported total exceeds the limit. A blocked investigator step writes the
   trajectory with the error and no report.
 - The explorer blanks, oldest first, its tool results, then its earlier test requests (never the
-  latest), then the reasoning in its earlier replies, when a request would not fit. Saved views are
-  kept, and files can be read again.
+  latest), then the reasoning in its earlier replies, when a request would not fit. Each trim goes
+  down to 70% of the limit, and a blanked message stays blanked on every later call, so the request
+  prefix (and the prompt cache) only changes at a trim. Re-trimming on every call had made each
+  later call a cache miss: in one real run, 37 calls at ~125K tokens were written to the cache
+  again ($0.31 each instead of ~$0.03). Saved views are kept, and files can be read again.
 - The investigator's list of tested diagrams is kept within what is left of each call: if it would
   not fit, its oldest entries are reduced to their name and verdict.
 - Safety stops on runaway runs, which do not shape the work: `--investigator-max-turns` (default
@@ -127,8 +133,8 @@ harness keeps the longest possible prefix identical:
 | `ρ` | tokens per byte used for estimates | starts at 1/3 |
 
 **Estimate.** No tokenizer is bundled, so sizes are estimated from bytes:
-`t(x) = ceil(bytes(x) · ρ)`. Real code and English average 3.5–4.5 bytes per token, so `ρ = 1/3`
-overestimates. After each call, `ρ ← max(ρ, 1.05 · I / bytes(request))`. Since `ρ` never decreases,
+`t(x) = ceil(bytes(x) · ρ)`, where encrypted reasoning counts as `3/40` of its bytes. Real code and
+English average 3.5–4.5 bytes per token, so `ρ = 1/3` overestimates. After each call, `ρ ← max(ρ, 1.05 · I / bytes(request))`. Since `ρ` never decreases,
 `t(x) ≥` real tokens for text like that already seen, and every check below is made with `t`.
 
 **Representation.** `R = t(document)`, the estimate of the whole YAML document (header, model,
@@ -227,10 +233,11 @@ every request.
   (refused); two diagrams saved in one response (tested in turn, numbered 01 and 02, both kept);
   the explorer reading outside the repository with absolute, `../`, `~` and `grep` paths (refused,
   the file never reaches the model); report line numbers corrected from the snippets; `--max-cost`
-  stopping the run (exit 4, nothing sent after the stop); invalid limits
+  stopping the run (exit 4, nothing sent after the stop); explorer trims that persist and are not
+  repeated on every call; invalid limits
   refused at startup; and the unit tests for `representation.mjs` (`test/representation.test.mjs`,
   including canonical YAML: equivalent models give a byte-identical document and every value
-  survives exactly) and `source.mjs` (`test/source.test.mjs`).
+  survives exactly), `source.mjs` (`test/source.test.mjs`) and `budget.mjs` (`test/budget.test.mjs`).
 
 Fetch pico with:
 

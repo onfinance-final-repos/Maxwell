@@ -22,9 +22,13 @@ Save these views with `save_view` (kind, name, content):
 The harness combines your `model` view and your `structural` views into ONE YAML document, the
 JSON/YAML representation of the system: `system_model` (your model) and `diagrams` (your
 structural views, by name). That document must not exceed {{MODEL_BUDGET_TOKENS}} tokens; structural
-diagrams that do not fit are left out, class first to keep and profile last. Prefer precise facts
-about the relevant code over coverage of unrelated code. Do not draw behavioral diagrams: the
-investigator writes those itself.
+diagrams that do not fit are left out, class first to keep and profile last. Cover the code the
+task points to completely: every entry point, every check on the path (authentication,
+authorization, ownership, validation, bounds) and every sink, each backed by code_facts. The
+investigator cannot read the code, so whatever you leave out it cannot reason about; use the
+budget rather than summarising, and leave out only code unrelated to the task. Keep the model
+valid YAML: quote any value that contains `: `, `#` or starts with a special character. Do not
+draw behavioral diagrams: the investigator writes those itself.
 
 Later, the harness may send you TEST REQUESTS: a behavioral diagram the investigator wrote. Test
 it against the code as the request asks, and reply in plain text; do not save views then.

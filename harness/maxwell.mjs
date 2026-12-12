@@ -168,36 +168,43 @@ async function createChain({ label, systemPrompt, tools, customTools, trimContex
 		} else if (trimContext) {
 			// Keep each request under the limit by blanking, oldest first: tool results, then earlier
 			// test requests (never the latest message), then the reasoning in earlier replies. The
-			// system prompt (and so the cached prefix) is never touched.
+			// system prompt (and so the cached prefix) is never touched. A blanked message stays blanked
+			// on every later call (the session only appends, so positions are stable), and each trim goes
+			// down to TRIM_TO of the limit: the request prefix, and so the prompt cache, then stays the
+			// same until the next trim instead of changing on every call.
+			const TRIM_TO = 0.7;
+			const done = new Map(); // message position -> pass that blanked it
+			const isTestRequest = (m) =>
+				m.role === "user" && (typeof m.content === "string" ? m.content : JSON.stringify(m.content)).includes("TEST REQUEST");
+			const passes = [
+				(m) => m.role === "toolResult",
+				(m, i, last) => i < last && isTestRequest(m),
+				(m, i, last) => i < last && m.role === "assistant" && (m.content ?? []).some((c) => c.type === "thinking"),
+			];
+			const blank = [
+				(m) => (m.content = [{ type: "text", text: "[older tool output removed to fit the per-call limit]" }]),
+				(m) => (m.content = [{ type: "text", text: "[earlier test request removed to fit the per-call limit]" }]),
+				(m) => (m.content = m.content.filter((c) => c.type !== "thinking")),
+			];
 			api.on("context", (event) => {
 				const limit = cfg.stepBudget - cfg.minOutput - budget.tokensOf(systemPrompt) - 6_000;
-				const msgs = event.messages;
-				let size = budget.tokensOf(JSON.stringify(msgs));
-				let n = 0; // event.messages is a fresh copy per call, so count per call
-				const lastIndex = msgs.length - 1;
-				const isTestRequest = (m) =>
-					m.role === "user" && (typeof m.content === "string" ? m.content : JSON.stringify(m.content)).includes("TEST REQUEST");
-				const passes = [
-					(m) => m.role === "toolResult" && !m.__trimmed,
-					(m, i) => i < lastIndex && isTestRequest(m) && !m.__trimmed,
-					(m, i) => i < lastIndex && m.role === "assistant" && (m.content ?? []).some((c) => c.type === "thinking"),
-				];
-				const blank = [
-					(m) => (m.content = [{ type: "text", text: "[older tool output removed to fit the per-call limit]" }]),
-					(m) => (m.content = [{ type: "text", text: "[earlier test request removed to fit the per-call limit]" }]),
-					(m) => (m.content = m.content.filter((c) => c.type !== "thinking")),
-				];
-				for (let p = 0; p < passes.length && size > limit; p++) {
-					msgs.forEach((m, i) => {
-						if (size <= limit || !passes[p](m, i)) return;
-						const before = budget.tokensOf(JSON.stringify(m));
-						blank[p](m);
-						m.__trimmed = true;
-						size -= before - budget.tokensOf(JSON.stringify(m));
-						n++;
-					});
+				const msgs = event.messages; // a fresh copy per call: re-apply earlier trims first
+				for (const [i, p] of done) if (msgs[i]) blank[p](msgs[i]);
+				let size = budget.messagesTokens(msgs);
+				if (size > limit) {
+					const target = Math.floor(limit * TRIM_TO);
+					const last = msgs.length - 1;
+					for (let p = 0; p < passes.length && size > target; p++) {
+						msgs.forEach((m, i) => {
+							if (size <= target || done.has(i) || !passes[p](m, i, last)) return;
+							const before = budget.messagesTokens(m);
+							blank[p](m);
+							done.set(i, p);
+							size -= before - budget.messagesTokens(m);
+						});
+					}
 				}
-				trimmed.count = Math.max(trimmed.count, n);
+				trimmed.count = done.size;
 				return { messages: msgs };
 			});
 		}

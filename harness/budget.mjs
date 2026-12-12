@@ -8,6 +8,28 @@
 // input + output exceeds the budget is flagged as a violation.
 
 const DEFAULT_BYTES_PER_TOKEN = 3; // conservative for code and English (o200k averages ~3.5-4.5)
+// Encrypted reasoning passed back to the API (encrypted_content in a request, thinkingSignature in
+// pi's messages) is billed at about its reasoning-token count: 2,700 encrypted bytes counted as
+// ~35 input tokens (~77 bytes per token). Counted at 3 bytes per token it made long explorer
+// histories look twice their real size. 40 bytes per token keeps a 2x margin.
+const ENCRYPTED_BYTES_PER_TOKEN = 40;
+const ENCRYPTED_KEYS = new Set(["encrypted_content", "thinkingSignature"]);
+
+/**
+ * Size of a value as sent, in "plain-text-equivalent" bytes: its JSON with encrypted reasoning
+ * counted at ENCRYPTED_BYTES_PER_TOKEN instead of DEFAULT_BYTES_PER_TOKEN.
+ */
+export function sentBytes(value) {
+	let encrypted = 0;
+	const json = JSON.stringify(value, (k, v) => {
+		if (ENCRYPTED_KEYS.has(k) && typeof v === "string") {
+			encrypted += v.length;
+			return "";
+		}
+		return v;
+	});
+	return Buffer.byteLength(json ?? "", "utf8") + Math.ceil((encrypted * DEFAULT_BYTES_PER_TOKEN) / ENCRYPTED_BYTES_PER_TOKEN);
+}
 
 export class StepBudget {
 	constructor({ stepBudget, minOutput = 16_000, safety = 1_000, maxOutputCap = Number.POSITIVE_INFINITY } = {}) {
@@ -24,10 +46,7 @@ export class StepBudget {
 
 	/** Estimated input tokens for a request payload (instructions, input items and tool schemas). */
 	estimateInput(payload) {
-		const bytes = Buffer.byteLength(
-			JSON.stringify({ instructions: payload.instructions, input: payload.input, tools: payload.tools }),
-			"utf8",
-		);
+		const bytes = sentBytes({ instructions: payload.instructions, input: payload.input, tools: payload.tools });
 		return { bytes, tokens: Math.ceil(bytes * this.tokensPerByte) };
 	}
 
@@ -75,6 +94,11 @@ export class StepBudget {
 	/** Approximate tokens of a string, using the current calibration. */
 	tokensOf(text) {
 		return Math.ceil(Buffer.byteLength(text, "utf8") * this.tokensPerByte);
+	}
+
+	/** Approximate tokens of messages as they will be sent (encrypted reasoning at its real weight). */
+	messagesTokens(messages) {
+		return Math.ceil(sentBytes(messages) * this.tokensPerByte);
 	}
 
 	summary() {

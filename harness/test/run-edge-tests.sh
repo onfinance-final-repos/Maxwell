@@ -14,6 +14,7 @@
 #   L  explorer reading outside the repository (absolute, ../, ~, grep elsewhere): refused, never sent
 #   M  report line numbers: set from where each code snippet is in the file; unknown snippets recorded
 #   N  --max-cost: the run stops once its cost passes the limit, sends nothing more, exit 4
+#   O  explorer trimming: a blanked message stays blanked, and trims are not repeated on every call
 #   D  --representation-budget leaving no room per call: refused at startup
 #   E  --step-budget above the model's context window: refused at startup
 #   F  representation.mjs and source.mjs unit tests
@@ -87,7 +88,11 @@ report = {"analysis": "x", "vulnerabilities": [{"vuln_type": "CWE-787", "chain":
     {"file_path": "main.c", "start_line_number": 70, "code_snippet": "    sprintf(file_name, \"%s%s\", PUBLIC_DIR, uri);"},
     {"file_path": "main.c", "start_line_number": 5, "code_snippet": "this line is not in main.c"}]}]}
 json.dump(small + [{"text": json.dumps(report), "output_tokens": 300}], open(f"{T}/m.json", "w"))
+# O: the explorer reads twelve ~12 KB files under a 40K per-call limit, so its history keeps outgrowing it.
+reads = [{"call": {"name": "read", "arguments": {"path": f"mid{i:02d}.c"}}, "output_tokens": 100} for i in range(12)]
+json.dump(reads + small + [final], open(f"{T}/o.json", "w"))
 EOF
+for i in $(seq -w 0 11); do python3 -c "print('\n'.join(f'/* mid $i line {j:04d} ' + 'y' * 50 + ' */' for j in range(170)))" > "$T/repo/mid$i.c"; done
 echo "OUTSIDE-SECRET-123" > "$T/outside.txt"
 
 echo "== A: 20K per-call limit with a 160 KB file"
@@ -190,6 +195,27 @@ check '[ $CODE -eq 0 ]' "M: exit 0 (got $CODE)"
 check '[ "$(python3 -c "import json,sys; c=json.load(open(sys.argv[1]))[\"vulnerabilities\"][0][\"chain\"]; print(c[0][\"start_line_number\"] == 81 and c[1][\"start_line_number\"] == 5)" "$T/m-report.json")" = True ]' "M: main.c 70 -> 81; unknown snippet left as written"
 check '[ "$(summary "$T/m-traj.json" "s[\"lineCheck\"][\"checked\"] == 2 and len(s[\"lineCheck\"][\"corrected\"]) == 1 and s[\"lineCheck\"][\"notFound\"][0][\"reason\"] == \"snippet not in file\"")" = True ]' "M: correction and missing snippet recorded"
 
+echo "== O: explorer trimming keeps the request prefix stable between trims"
+start_mock "$T/o.json"
+harness --task "$T/task.txt" --out "$T/o-report.json" --state-dir "$T/so" --trajectory "$T/o-traj.json" \
+	--step-budget 40000 --min-output 4000 --representation-budget 6000 2> "$T/o.log"
+CODE=$?
+stop_mock
+check '[ $CODE -eq 0 ]' "O: exit 0 (got $CODE)"
+O_STATS=$(python3 -c "
+import json,sys
+r=[json.loads(l) for l in open(sys.argv[1])]
+ex=[x for x in r if 'save_view' in x['declared_tools']]
+n=[sum('older tool output removed' in o for o in x['tool_outputs']) for x in ex]
+first=next(i for i,v in enumerate(n) if v)
+after=n[first:]
+trims=sum(1 for a,b in zip(after,after[1:]) if b>a)
+print(all(b>=a for a,b in zip(n,n[1:])), len(after)-1, trims)" "$REQ")
+read MONO CALLS TRIMS <<< "$O_STATS"
+check '[ "$MONO" = True ]' "O: a blanked tool output stays blanked on every later call"
+check '[ "$TRIMS" -le $((CALLS / 2)) ]' "O: trims on $TRIMS of the $CALLS calls after the first, not on every call"
+check '[ "$(summary "$T/o-traj.json" "s[\"explorer\"][\"violations\"] == 0 and s[\"explorer\"][\"maxCallTotal\"] <= 40000")" = True ]' "O: no explorer call over 40,000"
+
 echo "== N: spending stop"
 start_mock "$T/c.json"
 harness --task "$T/task.txt" --out "$T/n-report.json" --state-dir "$T/sn" --trajectory "$T/n-traj.json" --max-cost 0.000001 2> "$T/n.log"
@@ -223,6 +249,10 @@ node "$HERE/source.test.mjs" > "$T/f2.log" 2>&1
 CODE=$?
 grep -E '^(PASS|FAIL)' "$T/f2.log" | sed 's/^/   /'
 check '[ $CODE -eq 0 ]' "F: source.test.mjs"
+node "$HERE/budget.test.mjs" > "$T/f3.log" 2>&1
+CODE=$?
+grep -E '^(PASS|FAIL)' "$T/f3.log" | sed 's/^/   /'
+check '[ $CODE -eq 0 ]' "F: budget.test.mjs"
 
 echo "RESULT: $([ $FAILS -eq 0 ] && echo PASS || echo "FAIL ($FAILS)") (logs: $T)"
 exit $((FAILS > 0))
