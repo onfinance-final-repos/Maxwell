@@ -46,6 +46,8 @@ Maxwell/
 │       └── credentials.json              # sops/age-encrypted references, never values
 ├── company-profile/
 │   └── <company_id>/
+│       ├── catalogs/                     # optional: the company's own controls (co:<company_id>:<slug>)
+│       │   └── <slug>.catalog.json
 │       ├── change_management/
 │       │   ├── initiatives/
 │       │   │   └── <init_id>/
@@ -71,6 +73,7 @@ Maxwell/
 │       │   └── <vendor_id>.json
 │       ├── context.json              # organization context tree built by refresh-ctx
 │       ├── details.json
+│       ├── regulators.json               # optional: the company's own regulators and sources
 │       └── summary.md
 ├── cves/
 │   ├── data/
@@ -139,6 +142,14 @@ Every finding, risk and initiative must cite at least one `regulatoryRef` from t
 specific Indian instrument that applies to the company's `entityTypes` (SEBI CSCRF, RBI Directions 2026, IRDAI
 2023, CERT-In 2022, DPDP Rules 2025) and add global mappings second. Severity and SLA due dates come from
 `.claude/skills/regulatory-catalogs/references/sla-table.json`, not from intuition.
+A company may also have its own catalogs (an internal policy, a customer contract's security schedule, a sector
+circular the shared catalogs lack) under `company-profile/<company_id>/catalogs/`, with ids `co:<company_id>:<slug>`.
+They apply to that company only and are cited exactly like shared controls (regulatory-catalogs skill section 8);
+never cite one company's `co:` ids in another company's files or in shared files. Add one with
+`node .claude/scripts/catalogs/add-company-catalog.mjs <spec.json | -> [--dry-run] [--force]` (`/add-company-catalog`
+in chat), never by hand. When you start a workflow from chat for a company that has them, pass
+`node .claude/scripts/catalogs/company.mjs args <company_id>` as `companyCatalogs` in the args; headless runs do this
+themselves.
 
 ## 7. Workflows, agents, skills
 - The 26 workflows are `.claude/workflows/<name>.js`; invoke them as `/<name> <company_id> [flags]`. They fan out
@@ -147,7 +158,11 @@ specific Indian instrument that applies to the company's `entityTypes` (SEBI CSC
   `.claude/skills/runtime-probe-rules-of-engagement`, and honour `--dry-run` by planning and requesting evidence
   instead of executing.
 - Reports are written to `summary.md` sections and `soc` observations, never to new files.
-- Utility commands: `/validate`, `/kpis`, `/seed-company`, `/status`, `/connect-sandbox`.
+- Utility commands: `/validate`, `/kpis`, `/seed-company`, `/status`, `/connect-sandbox`, `/config`, `/add-company-catalog`.
+- Add an application with `node .claude/scripts/apps/add.mjs <spec.json | -> [--checkout] [--dry-run]` (appId, repos
+  with url and full pinnedCommit, age `sopsRecipients`); it validates before writing and never overwrites an existing
+  application without `--force`. Never write `applications/<app_id>/` files for a new application by hand. Run
+  `/refresh-apps` before any probe: probes pick targets from repository facts the writer cannot fully know.
 - `/refresh-ctx` builds `company-profile/<c>/context.json` (business units, licences, obligations, questionnaires,
   processes, offerings, segments, platforms). Questions no source could answer stay `open`; when a human is chatting,
   ask them and record each answer with `node .claude/scripts/ctx/answer.mjs <c> <question_id>` (answer on stdin).
@@ -165,6 +180,22 @@ timelines agree with each other. 4. You did not create any file outside the layo
 - Claude Code: `node .claude/scripts/run-headless.mjs --workflow <name> --company <company_id> [--app <id>] [--env <id>] [--dry-run]`.
   Default model is Opus (`--model opus`). If another model is requested and it hits a usage limit (HTTP 429), the
   runner retries the whole invocation on `--fallback-model` (default `opus`). Every session is ingested for KPIs.
+  A run succeeds only when the workflow itself completed with no failed agent. Otherwise the JSON result says why in
+  `outcomeReason`, `workflowRun` gives `{name, launched, status, failedAgents}`, and `outcome` is `max-budget` when
+  the `--budget-usd` cap was reached (also while the workflow ran in the background), `max-turns`, or `error`.
+  The JSON result also lists what the run did: `files` (workspace files it changed; session KPI files apart in
+  `sessionFiles`), `ledger` (records appended to the company's `soc/main.jsonl`: count, by kind, ids; or
+  `{rewritten: true}` when the file was rewritten instead of appended to), `findings` (id, title, severity, status,
+  fingerprint of each new finding record) and `validation` (`--validate` runs `npm run validate` afterwards).
+  `--result-file <path>` also writes it to a file outside the workspace.
+- Settings (models and the opus/sonnet/haiku aliases, the price table, the executor file, the sandbox credentials
+  folder, the ComplianceOS login) can be shown and changed with `node .claude/scripts/config/config.mjs`
+  (`keys`, `get`, `set`, `unset`; `/config` in chat). All of them are optional: with no host config file and none of
+  their environment variables, Maxwell runs exactly as it always has. Each setting's environment variable wins over
+  the host config file (`~/.config/maxwell/config.json` or `MAXWELL_CONFIG_FILE`), so a hosted run can supply all of
+  them without writing anything; a hosted harness that must not let agents change settings sets
+  `MAXWELL_CONFIG_READONLY=1`. Secret-bearing settings hold the name of an environment variable, never a value:
+  never pass a secret to `config.mjs`, and never edit the host config file or `sdlc/executor.json` by hand.
 - OpenCode: add `--harness opencode`. Default model `anthropic/claude-opus-5` (override with `--model` or
   `MAXWELL_OPENCODE_MODEL`). OpenCode authenticates from `ANTHROPIC_API_KEY` in the environment, so no interactive
   `opencode auth login` is needed on headless hosts. Keep the key in the host environment or a secret manager,
@@ -185,6 +216,9 @@ timelines agree with each other. 4. You did not create any file outside the layo
 - Scanners run only through `node .claude/scripts/toolchain/scan.mjs` at the versions pinned in
   `.claude/skills/scanner-toolchain/references/toolchain.json` (exact version, sha256 per platform, image digest or
   hash-locked Python lock). Never call a scanner binary or install one another way. See skill `scanner-toolchain`.
+- CloudFormation templates are verified with AWS's own tooling through `node .claude/scripts/toolchain/cfn-verify.mjs`
+  (cfn-lint, cfn-guard with AWS's Guard rule sets, a local emulator on loopback, and read-only AWS calls with the
+  company's AWS read-only access key, optional). It never changes a company's AWS resources or code. See skill `cfn-verification`.
 - Runtime probe commands run only through `node .claude/scripts/sandbox/exec.mjs`, which enforces the rules of
   engagement and resolves credentials itself. Never call kubectl, aws, gcloud, az, docker, curl, openssl or ssh
   directly. See skill `sandbox-executors`.

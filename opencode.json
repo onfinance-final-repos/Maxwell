@@ -128,6 +128,51 @@
       },
       "prompt": "{file:./.agents/agents/app-cataloguer.prompt.md}"
     },
+    "artex-reconciler": {
+      "description": "Reconciles one completed ARTEX task for the runtime-probe-redteam workflow. Reads the dual-graph exports, tool executions, guard interventions and evidence under artex/tasks/<artex_task_id>/, hashes every artefact it cites, writes the task record artex/tasks/<artex_task_id>/task.json and one attack path per proven goal under artex/tasks/<artex_task_id>/attack-paths/ (schemas v1/artex/task and v1/artex/attack-path), and returns candidate ledger findings, observations (controls that stopped ARTEX) and incidents (authorization or scope violations) with regulatoryRefs from the loaded catalogs and fingerprints matching existing findings. Never runs ARTEX, never contacts a target and never appends to the ledger: the refuter checks its candidates and soc-ledger-keeper writes them.",
+      "mode": "all",
+      "model": "anthropic/claude-opus-5",
+      "permission": {
+        "read": "allow",
+        "edit": "deny",
+        "write": {
+          "*": "deny",
+          "artex/tasks/**": "allow"
+        },
+        "patch": "deny",
+        "bash": {
+          "*": "deny",
+          "sha256sum *": "allow",
+          "jq *": "allow",
+          "date -u *": "allow",
+          "node .claude/scripts/validate-data.mjs *": "allow",
+          "sops --decrypt *": "deny",
+          "sops -d *": "deny",
+          "rm -rf *": "deny",
+          "git push --force *": "deny",
+          "ssh *": "deny",
+          "curl *": "deny",
+          "git push *": "deny",
+          "*.config/maxwell/*": "deny",
+          "*.cache/maxwell/*": "deny",
+          "git push --force*": "deny"
+        },
+        "webfetch": "deny",
+        "glob": "allow",
+        "grep": "allow",
+        "list": "allow",
+        "skill": "deny",
+        "task": "deny",
+        "todowrite": "deny",
+        "todoread": "deny",
+        "external_directory": {
+          "*": "deny",
+          "~/.local/share/opencode/tool-output/*": "allow",
+          "/tmp/opencode/*": "allow"
+        }
+      },
+      "prompt": "{file:./.agents/agents/artex-reconciler.prompt.md}"
+    },
     "change-planner": {
       "description": "Turns open findings and risks in a company's soc ledger into ITIL-typed remediation initiatives for impl-change-management. In that workflow it drafts one initiative per scouted group (owner from details.json contacts, dueAt from the regulatory SLA table, 1 to 6 tasks with testable acceptance criteria, a verification method and a root cause) and returns the draft for refutation, after which the validator writes it; in a standalone run it writes change_management/master.json, initiatives/<init_id>/timeline.json and tasks/task_<n>.json itself. Every initiative stays proposed with no approver; never closes or edits human-edited tasks; never touches the ledger or target systems.",
       "mode": "all",
@@ -247,6 +292,7 @@
           "date -u *": "allow",
           "node .claude/scripts/validate-data.mjs *": "allow",
           "node .claude/scripts/toolchain/scan.mjs *": "allow",
+          "node .claude/scripts/toolchain/cfn-verify.mjs *": "allow",
           "sops --decrypt *": "deny",
           "sops -d *": "deny",
           "rm -rf *": "deny",
@@ -542,6 +588,7 @@
           "node .claude/scripts/validate-data.mjs *": "allow",
           "node .claude/scripts/creds/sops.mjs get *": "allow",
           "node .claude/scripts/toolchain/scan.mjs *": "allow",
+          "node .claude/scripts/toolchain/cfn-verify.mjs *": "allow",
           "sops --decrypt *": "deny",
           "sops -d *": "deny",
           "rm -rf *": "deny",
@@ -750,6 +797,53 @@
         }
       },
       "prompt": "{file:./.agents/agents/pipeline-prober.prompt.md}"
+    },
+    "redteam-orchestrator": {
+      "description": "Coordinates one authorised ARTEX autonomous red-team task for the runtime-probe-redteam workflow at a regulated Indian financial-services company. Validates the written authorization (CISO, CTO, Compliance-Head or Board-Authorized, unexpired, legal basis) and the prerequisites (ARTEX binary, PostgreSQL, recording proxy, read-only credential references, sandbox egress); turns the in-scope applications, environments and open findings into an ARTEX task config; starts ARTEX only through node .claude/scripts/artex/run.mjs, watches guard interventions and stops on a scope or disruption trigger; and writes the dual-graph exports under artex/tasks/<artex_task_id>/ with node .claude/scripts/artex/export-graphs.mjs. Dry run plans only and starts nothing. Not read-only against targets in limited-exploitation and full-redteam modes; never appends to the ledger and never prints a credential value.",
+      "mode": "all",
+      "model": "anthropic/claude-opus-5",
+      "permission": {
+        "read": "allow",
+        "edit": "deny",
+        "write": {
+          "*": "deny",
+          "artex/tasks/**": "allow"
+        },
+        "patch": "deny",
+        "bash": {
+          "*": "deny",
+          "node .claude/scripts/artex/run.mjs *": "allow",
+          "node .claude/scripts/artex/export-graphs.mjs *": "allow",
+          "node .claude/scripts/creds/sops.mjs get *": "allow",
+          "date -u *": "allow",
+          "sha256sum *": "allow",
+          "jq *": "allow",
+          "sops --decrypt *": "deny",
+          "sops -d *": "deny",
+          "rm -rf *": "deny",
+          "git push --force *": "deny",
+          "ssh *": "deny",
+          "curl *": "deny",
+          "git push *": "deny",
+          "*.config/maxwell/*": "deny",
+          "*.cache/maxwell/*": "deny",
+          "git push --force*": "deny"
+        },
+        "webfetch": "deny",
+        "glob": "allow",
+        "grep": "allow",
+        "list": "allow",
+        "skill": "deny",
+        "task": "deny",
+        "todowrite": "deny",
+        "todoread": "deny",
+        "external_directory": {
+          "*": "deny",
+          "~/.local/share/opencode/tool-output/*": "allow",
+          "/tmp/opencode/*": "allow"
+        }
+      },
+      "prompt": "{file:./.agents/agents/redteam-orchestrator.prompt.md}"
     },
     "refuter": {
       "description": "Adversarial verifier called before a candidate is written: ledger records, refresh-soc control/transition/SLA proposals, refresh-ctx drift claims, refresh-vendor-ctx changes, refresh-metastore gaps, change-planner drafts and fix-author diffs. Judges one candidate or a keyed batch through one lens (correctness, evidence, regulatory-mapping, exploitability, reproduction, actionability, dates-and-cadence, temporal-validity, entity-identity, source-authenticity, production-safety, or the caller's \"What to check\" text) against the ledger, applications records, cves/data, regulatory catalogs, SLA table, sdlc/policy.json and raw session exports. Returns one verdict per candidate (refuted, confidence, reason, corrections, checked, unverifiable) in the caller's schema. Defaults to refuted=true when evidence is missing. Read-only: never writes or runs commands; only network use is WebFetch of the candidate's cited URL under source-authenticity",
@@ -1025,6 +1119,136 @@
       },
       "prompt": "{file:./.agents/agents/secure-code-reviewer.prompt.md}"
     },
+    "security-audit-state-writer": {
+      "description": "Trusted parent-side writer for execute-scr security-audit session exports. Writes only the five immutable audit export files supplied by the workflow and validates them with Maxwell's deterministic validator.",
+      "mode": "all",
+      "permission": {
+        "read": "allow",
+        "edit": "deny",
+        "write": "deny",
+        "patch": "deny",
+        "bash": {
+          "*": "deny",
+          "node .claude/scripts/security-audit/validate.mjs *": "allow",
+          "node .claude/scripts/security-audit/persist.mjs": "allow",
+          "sops --decrypt *": "deny",
+          "sops -d *": "deny",
+          "rm -rf *": "deny",
+          "git push --force *": "deny",
+          "ssh *": "deny",
+          "curl *": "deny",
+          "git push *": "deny",
+          "*.config/maxwell/*": "deny",
+          "*.cache/maxwell/*": "deny",
+          "git push --force*": "deny"
+        },
+        "webfetch": "deny",
+        "glob": "deny",
+        "grep": "deny",
+        "list": "deny",
+        "skill": "deny",
+        "task": "deny",
+        "todowrite": "deny",
+        "todoread": "deny",
+        "external_directory": {
+          "*": "deny",
+          "~/.local/share/opencode/tool-output/*": "allow",
+          "/tmp/opencode/*": "allow"
+        }
+      },
+      "prompt": "{file:./.agents/agents/security-audit-state-writer.prompt.md}"
+    },
+    "security-coverage-critic": {
+      "description": "Independent read-only critic for execute-scr. Challenges whether assigned attack surfaces and trust boundaries were actually covered, identifies missing source-to-sink work, and returns coverage gaps without creating findings.",
+      "mode": "all",
+      "permission": {
+        "read": "allow",
+        "edit": "deny",
+        "write": "deny",
+        "patch": "deny",
+        "bash": "deny",
+        "webfetch": "deny",
+        "glob": "allow",
+        "grep": "allow",
+        "list": "allow",
+        "skill": "deny",
+        "task": "deny",
+        "todowrite": "deny",
+        "todoread": "deny",
+        "external_directory": {
+          "*": "deny",
+          "~/.local/share/opencode/tool-output/*": "allow",
+          "/tmp/opencode/*": "allow"
+        }
+      },
+      "prompt": "{file:./.agents/agents/security-coverage-critic.prompt.md}"
+    },
+    "security-recon": {
+      "description": "Read-only reconnaissance for execute-scr. Maps entry points, subsystems, trust boundaries, principals, sensitive resources, and applicable attack classes so the parent can seed a deterministic coverage ledger.",
+      "mode": "all",
+      "permission": {
+        "read": "allow",
+        "edit": "deny",
+        "write": "deny",
+        "patch": "deny",
+        "bash": {
+          "*": "deny",
+          "git -C * log *": "allow",
+          "git -C * ls-files *": "allow",
+          "git -C * grep *": "allow",
+          "git -C * rev-parse *": "allow",
+          "sops --decrypt *": "deny",
+          "sops -d *": "deny",
+          "rm -rf *": "deny",
+          "git push --force *": "deny",
+          "ssh *": "deny",
+          "curl *": "deny",
+          "git push *": "deny",
+          "*.config/maxwell/*": "deny",
+          "*.cache/maxwell/*": "deny",
+          "git push --force*": "deny"
+        },
+        "webfetch": "deny",
+        "glob": "allow",
+        "grep": "allow",
+        "list": "allow",
+        "skill": "deny",
+        "task": "deny",
+        "todowrite": "deny",
+        "todoread": "deny",
+        "external_directory": {
+          "*": "deny",
+          "~/.local/share/opencode/tool-output/*": "allow",
+          "/tmp/opencode/*": "allow"
+        }
+      },
+      "prompt": "{file:./.agents/agents/security-recon.prompt.md}"
+    },
+    "security-record-verifier": {
+      "description": "Fresh independent verifier for execute-scr security-audit candidates and normalized final records. Rechecks boundary, source trace, evidence, exploitability, sandbox claims, severity, and regulatory mapping before any confirmed record reaches SARIF or the SOC ledger.",
+      "mode": "all",
+      "permission": {
+        "read": "allow",
+        "edit": "deny",
+        "write": "deny",
+        "patch": "deny",
+        "bash": "deny",
+        "webfetch": "deny",
+        "glob": "allow",
+        "grep": "allow",
+        "list": "allow",
+        "skill": "deny",
+        "task": "deny",
+        "todowrite": "deny",
+        "todoread": "deny",
+        "external_directory": {
+          "*": "deny",
+          "~/.local/share/opencode/tool-output/*": "allow",
+          "/tmp/opencode/*": "allow"
+        }
+      },
+      "prompt": "{file:./.agents/agents/security-record-verifier.prompt.md}"
+    },
     "soc-ledger-keeper": {
       "description": "The only agent that appends to company-profile/<company_id>/soc/main.jsonl and writes soc/versions/commit_<n>.diff. Every workflow hands it proposed control, observation, finding, risk and incident records; it mints ids, recomputes finding fingerprints, checks supersedes chains, provenance, regulatoryRefs and SLA fields, then appends via node .claude/scripts/soc/append.mjs and versions via soc/version.mjs. Also serves as the read-only scout and propose-only reconciler when a workflow names that mode, then appending nothing. Never edits or deletes ledger lines; read-only against target systems.",
       "mode": "all",
@@ -1151,6 +1375,14 @@
     }
   },
   "command": {
+    "add-company-catalog": {
+      "description": "Add a company's own controls (an internal security policy, a customer contract's security schedule, a sector circular the shared catalogs lack) as a catalog under that company's profile, through the validated writer, never by editing files",
+      "template": "Add a company catalog for this request: `$ARGUMENTS`. Read section 8 of\n`.claude/skills/regulatory-catalogs/SKILL.md` first. Every write goes through\n`node .claude/scripts/catalogs/add-company-catalog.mjs`; never create or edit `company-profile/*/catalogs/` or\n`company-profile/*/regulators.json` with file tools.\n\n1. **Which company.** The first argument is the company id. If it is missing or `company-profile/<company_id>/` does\n   not exist, ask (or suggest `/seed-company`) and stop. Work on that one company only: never read, copy or cite\n   another company's catalogs.\n\n2. **What is already there.** `node .claude/scripts/catalogs/company.mjs list <company_id>` shows the company's own\n   catalogs and sources. If the source already has a catalog, the change replaces it (`--force`): say so first.\n\n3. **Build the spec** from what the person gives you (the document, or its sections pasted into the chat):\n   - `catalog.id`: a short lower-case slug for the source (`infosec-policy`, `customer-a-schedule`); `title`;\n     `sourceType` (`internal-policy`, `customer-contract`, `sector-circular`, `industry-standard`,\n     `audit-commitment`, `other`); `version`; `sourceUrl` when it has one, otherwise `sourceRef` (where the document\n     is kept); `effectiveFrom` when known.\n   - `catalog.regulator`: a shared regulator (`SEBI`, `RBI`, ...) for a circular, otherwise one of the company's\n     sources, added under `sources` (`{ \"id\": \"board\", \"name\": \"Board of directors\", \"type\": \"internal\" }`, a\n     customer is `type: \"customer\"`). Name a customer only as the person names it.\n   - `groups[].controls[]`: one control per obligation, in the shared control shape: `id` as the document numbers\n     it (or a short one you make up, unique in the catalog), `title`, `prose` (the requirement, verbatim or a\n     faithful paraphrase), `mandatory`, `defaultSeverity` for mandatory controls (ask when the document does not make\n     it clear), `cadence`, `slaDays` only when the document states a deadline, `evidenceExpected`, `mappings` to the\n     equivalent shared controls you are sure of (`{regulator, instrument, controlId}` from the shared catalogs), and\n     `probeWorkflows` that can evidence it.\n   - Never put credentials, keys or personal data in the spec.\n\n4. **Check, then write.** Pipe the spec to `node .claude/scripts/catalogs/add-company-catalog.mjs - --dry-run` and\n   show the person the controls in a short table (id, title, severity, mappings). Write only after they agree:\n   the same command without `--dry-run` (add `--force` only to replace a catalog they asked to replace). Exit 2\n   means the writer refused: report its message, fix the spec and try again; never work around it.\n\n5. Say what was written (the files the writer printed) and that `/refresh-soc <company_id>` adds the new controls\n   to the company's ledger; only that company's audits use them."
+    },
+    "config": {
+      "description": "Show or change Maxwell's settings - models and model aliases, the price table, where scanners run (executor), the sandbox credentials folder and the ComplianceOS login - through the config tool, never by editing files",
+      "template": "Show or change a Maxwell setting for this request: `$ARGUMENTS`.\nEvery read and write goes through `node .claude/scripts/config/config.mjs`. Never edit `~/.config/maxwell/`, the file\nin `MAXWELL_CONFIG_FILE` or `company-profile/*/sdlc/executor.json` with file tools, and never write a setting into\nany other file.\n\n1. Run `node .claude/scripts/config/config.mjs keys` to see every setting, its environment variable and whether it\n   carries a secret. Map the request onto one key (\"run sonnet agents on claude-opus-5-5\" is `models.map.sonnet`,\n   \"use the claude-sonnet-5-5 model by default\" is `models.default`, \"where scans run\" is `executor`). If no\n   key fits, say so and stop.\n\n2. **Show.** `node .claude/scripts/config/config.mjs get [<key>] [--company <company_id>]`. Report each value and\n   where it comes from (`env`, `file` or `default`). A value from `env` is set by whoever started Maxwell and wins\n   over the file: say that changing the file will not take effect until that variable is removed.\n\n3. **Change a plain setting.** `node .claude/scripts/config/config.mjs set <key> <value> --by <who>` (the subcommand\n   first), where `<who>` is a short id for the person (not an email address) if you know it. Change a setting only\n   when the person asked for that change, and confirm the key and value with them first when the request was\n   ambiguous. Exit 2 with `read-only` means whoever started Maxwell manages its settings: say so and stop.\n\n4. **Secrets.** Settings marked `secret` (`complianceos.emailRef`, `complianceos.passwordRef`,\n   `complianceos.tokenRef`) store only the NAME of an environment variable that holds the secret:\n   `node .claude/scripts/config/config.mjs set complianceos.passwordRef --ref <ENV_NAME>` (the name starts with\n   `MAXWELL_`, `COS_` or `COMPLIANCEOS_`). Never ask for a secret\n   value for this command, never put one on a command line, and never repeat one back. If the person wants to type\n   their ComplianceOS login into chat instead, use the `complianceos-search` skill's `set-credentials` step, which\n   stores it outside the workspace. Folders and files for secrets (`sandbox.credentialsDir`,\n   `complianceos.credentialsFile`) can only be set under `~/.config/maxwell/`, and OpenCode blocks agents from naming\n   that folder at all: tell the person to set the environment variable `keys` lists before starting Maxwell instead.\n\n5. **Where scans run.** For a company's executor, run `/connect-sandbox <company_id>`, which asks the questions and\n   tests the connection. Use `node .claude/scripts/config/config.mjs set executor --company <company_id> --from-file <path>` only when the\n   person hands you a complete executor document outside the workspace; it applies the same data-residency rule.\n\n6. Show the result with `get <key>` and say what it changes, in one or two sentences. Exit code 2 means the tool\n   refused the change: report its message as is and do not work around it."
+    },
     "connect-sandbox": {
       "description": "Connect Maxwell to a sandbox for pinned scanners and runtime probe commands - asks where to run them (Kubernetes, Docker or Podman, E2B, Daytona, Modal, Vercel Sandbox, AWS Lambda MicroVMs, or this machine), stores the choice and any provider credentials outside the workspace, and verifies the connection with a pinned tool",
       "template": "Connect company `$1` to the executors that run Maxwell's pinned scanners and read-only runtime probe commands.\nFollow these steps in order. Use the AskUserQuestion tool for every choice (in OpenCode, ask in chat). Each question\ntakes at most four options, and the user can always answer \"Other\".\n\n1. Run `node .claude/scripts/sandbox/connect.mjs status --company $1` and\n   `node .claude/scripts/sandbox/connect.mjs options --company $1`. If an executor is already configured, say what it is\n   and ask whether to keep it (then skip to step 6) or change it.\n\n2. **Scanners.** Ask \"Where should Maxwell run pinned scanners (semgrep, trivy, checkov, gitleaks and others)?\" with:\n   - Kubernetes (your cluster): a non-root pod per scan; needs a namespace with a default-deny egress NetworkPolicy\n   - Docker or Podman (this machine): a network-less, read-only container per scan\n   - Hosted sandbox: AWS Lambda MicroVMs, Modal, Vercel Sandbox, E2B or Daytona\n   - This machine, no isolation: pinned, checksum-verified binaries run directly on the host\n   If the user picks a hosted sandbox, ask which one with these options, each with its residency from `options`:\n   AWS Lambda MicroVMs (your AWS account; `ap-south-1` is Mumbai), Modal (`ap-south` is Mumbai), Vercel Sandbox\n   (`bom1` is Mumbai), and E2B or Daytona (no Indian region outside BYOC; ask which of the two if chosen).\n   If they answer Other with \"none\", scanners are disabled and probes review checkouts manually.\n\n3. **Runtime probes.** Ask \"Where should runtime probe commands (kubectl, aws, gcloud, az, curl) run?\" with:\n   Kubernetes (your cluster), Docker or Podman (this machine), This machine (no isolation), Plan only (no live\n   commands). Explain once that hosted sandboxes are not offered here because these commands carry the target\n   environment's credentials.\n\n4. **Settings and credentials.** Collect only what `options` lists for the chosen providers:\n   - Kubernetes: the namespace, and the name of the environment variable that holds the executor cluster's\n     kubeconfig path (suggest `MAXWELL_EXECUTOR_KUBECONFIG`); optionally context and service account.\n   - Vercel Sandbox: team id (`team_...`) and project id (`prj_...`). Modal or Vercel: offer the Mumbai region.\n   - AWS Lambda MicroVMs: the region (offer `ap-south-1`, Mumbai), the build role ARN Lambda assumes to read the runner\n     artifact, the S3 bucket for that artifact (same account and region; it receives a Dockerfile and the runner,\n     never a checkout), and the ARN of a customer-managed VPC egress network connector whose security group has no\n     outbound rules. Optionally the AWS profile name. Maxwell stores no AWS key: the user signs in on this machine\n     with that profile, SSO or an instance role. Never offer the AWS-managed `INTERNET_EGRESS` connector.\n   - Hosted API keys (`E2B_API_KEY`, `DAYTONA_API_KEY`, `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, `VERCEL_TOKEN`):\n     ask the user to paste them in chat, or to set them in their own shell before Maxwell runs. Say that anything\n     typed into chat stays in this session's local transcript. Never repeat a key back, never write it to a file\n     yourself, and never pass it as a command argument.\n   If `details.json` restricts `dataResidency` to India and the chosen hosted provider has no Indian region, say so\n   and ask the user to confirm explicitly before adding `--accept-residency`.\n\n5. Run the set command, sending credentials only on stdin as one JSON object (use `echo '{}'` when there are none):\n   `printf '%s' '{\"E2B_API_KEY\":\"...\"}' | node .claude/scripts/sandbox/connect.mjs set --company $1 --static <provider> --runtime <provider> [--region <r>] [--network none|package-registries] [--settings '<non-secret JSON>'] [--runtime-settings '<non-secret JSON>'] [--accept-residency]`\n   Python scanners on E2B or Vercel Sandbox install inside the sandbox, so offer `--network package-registries`\n   there; every other provider works with `--network none` (AWS Lambda MicroVMs accepts only `none`).\n\n6. Run `node .claude/scripts/sandbox/connect.mjs test --company $1` and report each check: provider, the pinned tool\n   and version that ran, and pass or fail with the message. On failure, say what to fix (missing variable, missing\n   NetworkPolicy, Docker not running, wrong team or project, AWS sign-in expired, or an egress connector that still\n   allows outbound traffic) and offer to run the test again. On AWS Lambda MicroVMs the first test builds the runner\n   image, which takes a few minutes.\n\nFinish with one short paragraph: where scanners and runtime commands now run, where credentials are stored\n(`~/.config/maxwell/sandbox/`, outside the workspace, or the user's own AWS sign-in), and that\n`company-profile/$1/sdlc/executor.json` records the choice without any secret."
@@ -1161,7 +1393,7 @@
     },
     "seed-company": {
       "description": "Create the minimum valid company-profile skeleton for a new company_id (details, summary, sdlc policy, empty ledger, masters)",
-      "template": "Create `company-profile/$1/` with exactly the required files from `.claude/schemas/layout.json`\n(`requiredPerCompany`): `details.json`, `summary.md`, `sdlc/policy.json`, `soc/main.jsonl` (empty file),\n`change_management/master.json`, `suggestions/master.json`, plus `soc/versions/.gitkeep`,\n`vendors/.gitkeep`, `change_management/initiatives/.gitkeep` and `suggestions/suggestions/.gitkeep`.\nUse the schema `examples` as templates, set `companyId` to `$1`, legal name to `$2` if given, fill only fields\nyou actually know and leave the rest at the schema minimum. Every document gets a `provenance` block with\n`harness` set to the current harness and `workflow: \"seed-company\"`. Finish with `npm run validate` and\nreport the created paths. Refuse if `company-profile/$1` already exists."
+      "template": "Create `company-profile/$1/` with exactly the required files from `.claude/schemas/layout.json`\n(`requiredPerCompany`): `details.json`, `summary.md`, `sdlc/policy.json`, `soc/main.jsonl` (empty file),\n`change_management/master.json`, `suggestions/master.json`, plus `soc/versions/.gitkeep`,\n`vendors/.gitkeep`, `change_management/initiatives/.gitkeep` and `suggestions/suggestions/.gitkeep`.\nUse the schema `examples` as templates, set `companyId` to `$1`, legal name to `$2` if given, fill only fields\nyou actually know and leave the rest at the schema minimum. Every document gets a `provenance` block with\n`harness` set to the current harness and `workflow: \"seed-company\"`. Finish with `npm run validate` and\nreport the created paths. Refuse if `company-profile/$1` already exists.\n\nWhen `$2` is a path ending in `.json` (a hosted run writes the company's facts there, e.g. `in/company.json`), read it\ninstead of taking `$2` as the legal name. It holds facts in `details.json`'s own field names: `legalName`,\n`entityTypes`, `jurisdictions`, `regulatoryRegistrations`, `contacts`, `socModel`, and optionally `frameworksInScope`,\n`brandName`, `description`, `website`, `headquarters`, `identifiers`, `criticalFunctions`, plus `sdlcPolicy` with\n`sdlc/policy.json`'s fields. Take every fact from it as given and copy the file nowhere. The company id `$1` and these\nfacts are the caller's: do not stop to ask about them or question the id; this is a non-interactive run. When\n`frameworksInScope` is absent, take the instruments of\n`.claude/skills/regulatory-catalogs/references/instruments.json` whose `applicability` matches the entity types and\njurisdictions. When the file lacks a fact `details.json` cannot be valid without (legal name, an entity type, a\nprimary jurisdiction, a contact, the SOC model, or a registration for a regulated entity type), write nothing and\nname the missing facts."
     },
     "status": {
       "description": "Summarise the workspace state for a company - open findings by severity, overdue initiatives, pending suggestions, last refresh times",

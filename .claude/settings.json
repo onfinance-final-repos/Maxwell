@@ -48,12 +48,14 @@
       "Workflow(kpis)",
       "Workflow(seed-company)",
       "Workflow(connect-sandbox)",
+      "Workflow(config)",
       "Workflow(status)",
       "Workflow(manual)",
       "Skill(validate)",
       "Skill(kpis)",
       "Skill(seed-company)",
       "Skill(connect-sandbox)",
+      "Skill(config)",
       "Skill(status)",
       "Bash(node .claude/hooks/*)",
       "Bash(node -e *)",
@@ -95,8 +97,8 @@
       "Bash(sops -d *)",
       "Bash(rm -rf *)",
       "Bash(git push --force *)",
-      "Write(./applications/*/repos/**)",
-      "Edit(./applications/*/repos/**)"
+      "Write(./applications/*/repos/*/**)",
+      "Edit(./applications/*/repos/*/**)"
     ],
     "ask": [
       "Bash(ssh *)",
